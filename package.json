@@ -1,0 +1,19 @@
+{
+  "name": "sunbird-chat-translator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Chat translation for Discord Phoenix on macOS and iOS",
+  "author": "oneulffu",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "quickjs-emscripten": "^0.32.0",
+    "typescript": "^7.0.2"
+  }
+}
