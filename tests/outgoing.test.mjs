@@ -78,11 +78,13 @@ test("iOS plain onSend is synchronous and only sends on confirmation", async () 
     assert.equal(h.send(payload), undefined);
     h.hooks.unload();
 });
+function enableOneShot(h) {
+    h.hooks.composer.onPress({ channelId: "10" });
+    h.hooks.page.sections.flatMap(section => section.buttons ?? []).find(item => item.label.includes("1×")).onPress();
+}
 test("one-shot consumes one eligible message and command preview cannot post after unload", async () => {
     const h = await start("ios", { outgoing: false });
-    h.api.ui.choose = async opts => opts.options.findIndex(({ label }) => label.includes("1×"));
-    h.hooks.composer.onPress({ channelId: "10" });
-    await drain();
+    enableOneShot(h);
     assert.equal(h.send({ content: "/other" }), undefined);
     assert.equal(h.send(payload), false);
     await drain();
@@ -101,9 +103,7 @@ test("one-shot consumes one eligible message and command preview cannot post aft
 test("one-shot nonce replay is blocked before and after iOS confirmation or cancellation, with one notice", async () => {
     for (const confirm of [0, 3]) {
         const h = await start("ios", { outgoing: false });
-        h.api.ui.choose = async options => options.options.findIndex(({ label }) => label.includes("1×"));
-        h.hooks.composer.onPress({ channelId: "10" });
-        await drain();
+        enableOneShot(h);
         const gate = Promise.withResolvers();
         h.answers.push(gate.promise);
         assert.equal(h.send(payload), false);

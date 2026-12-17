@@ -151,7 +151,7 @@ export class Runtime {
         if (this.disposed || this.accountProbe !== probe) return;
         this.accountProbe = undefined;
         if (user && (!this.account || user.id === this.account)) this.identify(user);
-        if (this.mobile || this.account) return;
+        if (this.account) return;
         // READY precedes the foreground cache update, so a probe there can still return null.
         this.retryAccount = this.scheduler.after(this.retryDelayMs, () => void this.ensureAccount());
         this.retryDelayMs = Math.min(maxAccountRetryMs, this.retryDelayMs * 2);
@@ -161,6 +161,7 @@ export class Runtime {
         if (!user.id || this.disposed) return;
         const changed = user.id !== this.account;
         if (changed) {
+            this.cancelDiscovery();
             if (this.account) {
                 this.guilds.clear();
                 this.active = "";
@@ -211,7 +212,7 @@ export class Runtime {
 
     observeUser(currentUserId: string | null) {
         if (currentUserId && this.mobile) this.identify({ id: currentUserId });
-        if (!this.mobile && !this.account) void this.ensureAccount();
+        if (!this.account) void this.ensureAccount();
     }
 
     context(ctx: Pick<Phoenix.UiContext, "channelId" | "currentUserId">) {
@@ -297,6 +298,7 @@ export class Runtime {
         }
         this.applyOverrides(overrides);
     }
+    get overridesReady() { return !!this.account && this.overridesLoaded; }
     ensureOverrides() {
         if (!this.account) {
             this.notify("noAccount");

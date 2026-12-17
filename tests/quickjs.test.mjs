@@ -49,7 +49,7 @@ test("real frozen QuickJS evaluates the bundle, renders, previews, persists and 
         evaluate(`host.hooks.messageCreate(host.fullMessage("2", "Hello"))`);
         drain();
         assert.equal(evaluate(`host.updates[0].content`), "안녕");
-        evaluate(`host.hooks.schema.status.onPress(); host.answers.push(0);`);
+        evaluate(`host.hooks.composer.onPress({ channelId: "10" }); host.answers.push(0);`);
         assert.equal(evaluate(`host.hooks.page.sections[0].type`), "text");
         assert.equal(evaluate(`host.send({ content: "Goodbye" })`), false);
         drain();

@@ -6,7 +6,7 @@ import type { Panel, SettingKey } from "./settings.ts";
 
 type Target = "channel" | "guild";
 type Direction = "incoming" | "outgoing";
-type PageOrigin = { current(): boolean; refresh(): void };
+type PageOrigin = { current(): boolean; refresh(): void; pending: number };
 type Option = { label: string; icon?: string; danger?: boolean; run(origin?: PageOrigin): void };
 const icon = "res://ic_mana_language";
 const svg = '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M2 5h13M8 2v3m4 0c-1 6-5 10-10 12m3-9c1 3 4 6 7 7m0 7 5-13 5 13m-8-5h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
@@ -38,6 +38,7 @@ export class Controls {
     private header: Phoenix.ButtonRemover;
     private composer: Phoenix.ButtonRemover;
     private page?: Phoenix.PageHandle;
+    private awaitingAccount = false;
     private shortcuts: Phoenix.Remover[] = [];
     constructor(rt: Runtime) {
         this.rt = rt;
@@ -51,11 +52,17 @@ export class Controls {
         });
         this.composer = phoenix.ui.addComposerButton({
             icon: rt.mobile ? icon : svg, label: rt.t("menu"),
-            onPress: ctx => { void this.quick(rt.context(ctx)); }
+            onPress: ctx => this.quick(rt.context(ctx))
         });
         rt.handles.push(this.header, this.composer);
         rt.handles.push(() => this.removeShortcuts());
-        rt.onReset(() => { this.page?.close(); this.page = undefined; });
+        rt.onReset(() => {
+            const pending = this.awaitingAccount;
+            this.awaitingAccount = false;
+            if (pending && rt.account && !rt.disposed) return;
+            this.page?.close();
+            this.page = undefined;
+        });
         if (!rt.mobile) for (const target of ["user", "channel", "guild"] as const) {
             const remove = phoenix.ui.addMenuAction?.({
                 target, label: "ChatTranslator",
@@ -101,7 +108,16 @@ export class Controls {
     }
     async choose(options: Option[], current = () => true, origin?: PageOrigin) {
         const epoch = this.rt.generation;
-        const index = await phoenix.ui.choose({ title: "ChatTranslator", options: options.map(({ run, ...item }) => item) });
+        let index: number;
+        if (origin) origin.pending++;
+        try {
+            index = await phoenix.ui.choose({ title: "ChatTranslator", options: options.map(({ run, ...item }) => item) });
+        } catch {
+            if (this.rt.valid(epoch)) this.rt.notify("choiceFailed");
+            return;
+        } finally {
+            if (origin) origin.pending--;
+        }
         if (!this.rt.valid(epoch) || !current() || (origin && !origin.current())) return;
         options[index]?.run(origin);
         if (origin && this.rt.generation !== epoch && !this.rt.disposed && !this.page) origin.refresh();
@@ -225,21 +241,14 @@ export class Controls {
             `${t("receive")}: ${pair(prefs.incoming, prefs.inFrom, prefs.inTo)}\n` +
             `${t("sendLabel")}: ${pair(prefs.outgoing, prefs.outFrom, prefs.outTo)}` };
     }
-    private async quick(channel: string, status = false): Promise<void> {
-        const { guilds, generation, mobile } = this.rt;
-        if (!this.rt.account) return this.rt.notify("noAccount");
-        if (!channel) return !mobile || status ? this.statusPage("") : this.rt.notify("noChannel");
-        if (!guilds.has(channel)) {
-            await this.rt.resolveGuild(channel);
-            if (!this.rt.valid(generation) || this.rt.active !== channel) return;
-        }
-        if (mobile && !status) return this.mobileQuick(channel);
+    private quick(channel: string) {
         this.statusPage(channel);
+        if (!this.rt.account) void this.rt.ensureAccount();
     }
     private shot(channel: string): Option {
-        const { t, once, mobile } = this.rt;
+        const { t, once } = this.rt;
         return {
-            label: `${t(mobile ? "oneShot" : "oncePanel")} · ${t(once.has(channel) ? "on" : "off")}`,
+            label: `${t("oncePanel")} · ${t(once.has(channel) ? "on" : "off")}`,
             icon: "res://ic_mana_send",
             run: () => {
                 if (!this.rt.ensureOverrides()) return;
@@ -247,23 +256,6 @@ export class Controls {
                 this.refresh();
             }
         };
-    }
-    private mobileQuick(channel: string) {
-        const { t, guilds } = this.rt;
-        const guild = guilds.get(channel);
-        return this.choose([
-            this.toggleOption("channel", channel, "incoming"),
-            this.toggleOption("channel", channel, "outgoing"),
-            this.shot(channel),
-            { label: t("languages"), icon, run: () => this.languages("channel", channel) },
-            { label: t("manage"), icon: "res://ic_mana_settings", run: () => this.choose([
-                ...(guild ? this.scopeOptions("guild", guild) : []),
-                this.ignore("channel", channel), this.resetOption("channel", channel),
-                { label: t("ignoreList"), icon: "res://ic_mana_block", run: () => this.open("ignoreList") }
-            ]) },
-            { label: t("statusCache"), icon: "res://ic_mana_info", run: () => this.open("status") },
-            { label: t("allSettings"), icon: "res://ic_mana_settings", run: () => this.settingsPage() }
-        ]);
     }
     private cacheSummary() {
         const { t, cache } = this.rt;
@@ -273,23 +265,34 @@ export class Controls {
     private switchButton(title: string, value: boolean, change: (next: boolean) => void): Phoenix.PageButton {
         return { label: `${title} · ${this.rt.t(value ? "on" : "off")}`, primary: value, onPress: () => change(!value) };
     }
-    private statusPage(channel: string) {
-        const { t, config, guilds, generation, mobile } = this.rt;
+    private statusPage(requestedChannel: string) {
+        const { t, config, guilds, generation, mobile, activeEpoch, overridesReady } = this.rt;
         const rich = this.richPage;
-        const guild = guilds.get(channel);
-        const prefs = this.rt.preferences(channel);
-        const current = () => this.rt.valid(generation) && this.page === page;
-        const origin = { current, refresh: () => this.statusPage(channel) };
+        const channel = overridesReady ? requestedChannel : undefined;
+        const guild = channel && guilds.get(channel);
+        const current = () => this.page === page;
+        const origin = { current, refresh: () => this.statusPage(channel ?? this.rt.active), pending: 0 };
         const change = (run: () => void) => {
             if (!current()) return;
             run();
-            this.statusPage(channel);
+            origin.refresh();
         };
         const button = ({ run, ...spec }: Option): Phoenix.PageButton => ({ ...spec, onPress: () => change(run) });
         const sections: Phoenix.PageSection[] = [this.summary(channel)];
         const directions = ["incoming", "outgoing"] as const;
-        if (!channel) sections.push({ type: rich ? "notice" : "text", title: t("general"), text: t("channelHint") });
+        if (!channel) sections.push({
+            type: rich ? "notice" : "text", title: t("general"),
+            text: t(overridesReady ? "channelHint" : this.rt.account ? "storageError" : "noAccount")
+        });
+        if (!overridesReady) sections.push({ type: "buttons", buttons: [{
+            label: t("loadChannelSettings"), onPress: () => {
+                if (!current()) return;
+                if (!this.rt.account) void this.rt.ensureAccount();
+                if (this.rt.ensureOverrides()) origin.refresh();
+            }
+        }] });
         if (channel) {
+            const prefs = this.rt.preferences(channel);
             const buttons: Phoenix.PageButton[] = [];
             for (const key of directions) {
                 const title = t(key === "incoming" ? "channelIn" : "channelOut");
@@ -332,18 +335,24 @@ export class Controls {
             { type: "code", title: t("cache"), text: this.cacheSummary() },
             { type: "buttons", buttons: [
                 allSettings,
-                ...(mobile && channel ? [{ label: t("menu"), onPress: () => { if (current()) void this.quick(channel); } }] : []),
                 ...(guild ? [{ label: t("serverSettings"), onPress: () => { if (current()) void this.choose(this.scopeOptions("guild", guild), undefined, origin); } }] : []),
                 ...(channel ? [] : [ignoreList]), connection, clear
             ] }
         );
         this.page?.close();
         const page = this.page = phoenix.ui.openPage({ title: t("status"), sections });
+        this.awaitingAccount = !this.rt.account;
+        if (channel && !guilds.has(channel)) {
+            void this.rt.resolveGuild(channel).then(resolved => {
+                if (resolved && guilds.get(channel) && this.rt.valid(generation) && current() && !origin.pending &&
+                    this.rt.active === channel && this.rt.activeEpoch === activeEpoch) origin.refresh();
+            });
+        }
     }
     private settingsPage() {
-        const { t, config, controls, mobile, generation } = this.rt;
+        const { t, config, controls, mobile } = this.rt;
         const rich = this.richPage;
-        const current = () => this.rt.valid(generation) && this.page === page;
+        const current = () => this.page === page;
         const sections: Phoenix.PageSection[] = mobile ? [this.summary()] : [];
         const group = (heading: string, keys: SettingKey[], text = "") => {
             sections.push({ type: "text", title: heading, text });
@@ -382,7 +391,7 @@ export class Controls {
         group(t("filters"), ["skipCode", "skipBots", "skipOwn", "skipSame", "skipTranslated", "showFailureReasons"]);
         const tool = (panel: Panel): Phoenix.PageButton => ({
             label: t(panel === "cache" ? "clear" : panel),
-            onPress: () => { if (current()) void this.open(panel, { current, refresh: () => this.settingsPage() }); }
+            onPress: () => { if (current()) void this.open(panel, { current, refresh: () => this.settingsPage(), pending: 0 }); }
         });
         const details = [
             ...(["deepKey", "azureKey"] as const).map(key => `${t(key)}: ${t(config[key] ? "configured" : "notConfigured")}`),
@@ -399,6 +408,7 @@ export class Controls {
         );
         this.page?.close();
         const page = this.page = phoenix.ui.openPage({ title: t("allSettings"), sections });
+        this.awaitingAccount = !this.rt.account;
     }
     private channelTargets(channel: string, change: (run: () => void) => void) {
         const { t, config } = this.rt;
@@ -440,17 +450,26 @@ export class Controls {
     async open(panel: Panel, origin?: PageOrigin) {
         if (panel === "ignoreList") return this.ignoreList();
         const { t, config, active, cache, generation } = this.rt;
-        if (panel === "status") return this.quick(active, true);
+        if (panel === "status") return this.quick(active);
         if (panel === "export") {
             phoenix.ui.copy(this.rt.exportConfig());
             return this.rt.notify("copied");
         }
         if (panel === "cache") {
             const prefs = this.rt.preferences(active);
-            const index = await phoenix.ui.showSheet({
-                title: t("clear"), text: this.cacheSummary(),
-                options: [t("channel"), t("currentLanguage"), t("expired"), t("account"), t("all")]
-            });
+            let index: number;
+            if (origin) origin.pending++;
+            try {
+                index = await phoenix.ui.showSheet({
+                    title: t("clear"), text: this.cacheSummary(),
+                    options: [t("channel"), t("currentLanguage"), t("expired"), t("account"), t("all")]
+                });
+            } catch {
+                if (this.rt.valid(generation)) this.rt.notify("choiceFailed");
+                return;
+            } finally {
+                if (origin) origin.pending--;
+            }
             const scope = (["channel", "language", "expired", "account", "all"] as const)[index];
             if (!scope || !this.rt.valid(generation) || (origin && !origin.current())) return;
             if (!this.rt.account && scope !== "all") return this.rt.notify("noAccount");

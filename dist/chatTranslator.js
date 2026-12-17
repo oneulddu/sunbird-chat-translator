@@ -836,6 +836,7 @@ WO|Wolof|월로프어`;
       "API 키와 수치 제한은 사용자 설정 → Sunbird → 플러그인 → ChatTranslator에서 변경하세요."
     ],
     channelHint: ["Open a channel to see its translation switches here.", "채널을 열면 여기에 해당 채널의 자동 번역 스위치가 표시됩니다."],
+    loadChannelSettings: ["Load channel settings", "채널 설정 불러오기"],
     credentials: ["API settings · keys are stored in plain text", "API 설정 · 키는 평문으로 저장됩니다"],
     deepKey: ["DeepL API key", "DeepL API 키"],
     azureKey: ["Azure subscription key", "Azure 구독 키"],
@@ -923,7 +924,6 @@ WO|Wolof|월로프어`;
     setKorean: ["Set Korean", "한국어로 설정"],
     shortcuts: ["Keyboard shortcuts", "키보드 단축키"],
     shortcutHint: ["⌘⇧T: toggle incoming translation · ⌘⌥T: translate next message (1×)", "⌘⇧T: 수신 자동 번역 전환 · ⌘⌥T: 다음 1회 번역 전환"],
-    oneShot: ["Translate next message (1×)", "다음 메시지만 번역 (1×)"],
     oncePanel: ["Translate next (1×)", "다음 1회 번역 (1×)"],
     globalIn: ["Global received auto-translate", "전체 수신 자동 번역"],
     globalOut: ["Global sent auto-translate", "전체 발신 자동 번역"],
@@ -936,8 +936,7 @@ WO|Wolof|월로프어`;
     autoIn: ["Auto-translate incoming", "수신 자동 번역"],
     autoOut: ["Auto-translate outgoing", "발신 자동 번역"],
     serverSettings: ["Server settings", "서버 설정"],
-    manage: ["Server settings and ignores…", "서버 설정 및 무시 관리…"],
-    statusCache: ["Status and cache…", "상태 및 캐시 관리…"],
+    choiceFailed: ["Could not open the selection menu.", "선택 메뉴를 열 수 없습니다."],
     on: ["On", "켜짐"],
     off: ["Off", "꺼짐"],
     noChannel: ["Open a channel or use /ct there first.", "먼저 채널을 열거나 해당 채널에서 /ct를 사용하세요."],
@@ -1554,7 +1553,7 @@ WO|Wolof|월로프어`;
       if (this.disposed || this.accountProbe !== probe) return;
       this.accountProbe = void 0;
       if (user && (!this.account || user.id === this.account)) this.identify(user);
-      if (this.mobile || this.account) return;
+      if (this.account) return;
       this.retryAccount = this.scheduler.after(this.retryDelayMs, () => void this.ensureAccount());
       this.retryDelayMs = Math.min(maxAccountRetryMs, this.retryDelayMs * 2);
     }
@@ -1562,6 +1561,7 @@ WO|Wolof|월로프어`;
       if (!user.id || this.disposed) return;
       const changed = user.id !== this.account;
       if (changed) {
+        this.cancelDiscovery();
         if (this.account) {
           this.guilds.clear();
           this.active = "";
@@ -1606,7 +1606,7 @@ WO|Wolof|월로프어`;
     }
     observeUser(currentUserId) {
       if (currentUserId && this.mobile) this.identify({ id: currentUserId });
-      if (!this.mobile && !this.account) void this.ensureAccount();
+      if (!this.account) void this.ensureAccount();
     }
     context(ctx) {
       this.observeUser(ctx.currentUserId);
@@ -1692,6 +1692,9 @@ WO|Wolof|월로프어`;
         phoenix.log.warn(this.t("storageError"));
       }
       this.applyOverrides(overrides);
+    }
+    get overridesReady() {
+      return !!this.account && this.overridesLoaded;
     }
     ensureOverrides() {
       if (!this.account) {
@@ -1796,6 +1799,7 @@ WO|Wolof|월로프어`;
     header;
     composer;
     page;
+    awaitingAccount = false;
     shortcuts = [];
     constructor(rt) {
       this.rt = rt;
@@ -1811,13 +1815,14 @@ WO|Wolof|월로프어`;
       this.composer = phoenix.ui.addComposerButton({
         icon: rt.mobile ? icon : svg,
         label: rt.t("menu"),
-        onPress: (ctx) => {
-          void this.quick(rt.context(ctx));
-        }
+        onPress: (ctx) => this.quick(rt.context(ctx))
       });
       rt.handles.push(this.header, this.composer);
       rt.handles.push(() => this.removeShortcuts());
       rt.onReset(() => {
+        const pending = this.awaitingAccount;
+        this.awaitingAccount = false;
+        if (pending && rt.account && !rt.disposed) return;
         this.page?.close();
         this.page = void 0;
       });
@@ -1868,7 +1873,16 @@ WO|Wolof|월로프어`;
     }
     async choose(options, current = () => true, origin) {
       const epoch = this.rt.generation;
-      const index = await phoenix.ui.choose({ title: "ChatTranslator", options: options.map(({ run, ...item }) => item) });
+      let index;
+      if (origin) origin.pending++;
+      try {
+        index = await phoenix.ui.choose({ title: "ChatTranslator", options: options.map(({ run, ...item }) => item) });
+      } catch {
+        if (this.rt.valid(epoch)) this.rt.notify("choiceFailed");
+        return;
+      } finally {
+        if (origin) origin.pending--;
+      }
       if (!this.rt.valid(epoch) || !current() || origin && !origin.current()) return;
       options[index]?.run(origin);
       if (origin && this.rt.generation !== epoch && !this.rt.disposed && !this.page) origin.refresh();
@@ -2007,21 +2021,14 @@ WO|Wolof|월로프어`;
 `) + `${t("receive")}: ${pair(prefs.incoming, prefs.inFrom, prefs.inTo)}
 ${t("sendLabel")}: ${pair(prefs.outgoing, prefs.outFrom, prefs.outTo)}` };
     }
-    async quick(channel, status = false) {
-      const { guilds, generation, mobile } = this.rt;
-      if (!this.rt.account) return this.rt.notify("noAccount");
-      if (!channel) return !mobile || status ? this.statusPage("") : this.rt.notify("noChannel");
-      if (!guilds.has(channel)) {
-        await this.rt.resolveGuild(channel);
-        if (!this.rt.valid(generation) || this.rt.active !== channel) return;
-      }
-      if (mobile && !status) return this.mobileQuick(channel);
+    quick(channel) {
       this.statusPage(channel);
+      if (!this.rt.account) void this.rt.ensureAccount();
     }
     shot(channel) {
-      const { t, once, mobile } = this.rt;
+      const { t, once } = this.rt;
       return {
-        label: `${t(mobile ? "oneShot" : "oncePanel")} · ${t(once.has(channel) ? "on" : "off")}`,
+        label: `${t("oncePanel")} · ${t(once.has(channel) ? "on" : "off")}`,
         icon: "res://ic_mana_send",
         run: () => {
           if (!this.rt.ensureOverrides()) return;
@@ -2029,24 +2036,6 @@ ${t("sendLabel")}: ${pair(prefs.outgoing, prefs.outFrom, prefs.outTo)}` };
           this.refresh();
         }
       };
-    }
-    mobileQuick(channel) {
-      const { t, guilds } = this.rt;
-      const guild = guilds.get(channel);
-      return this.choose([
-        this.toggleOption("channel", channel, "incoming"),
-        this.toggleOption("channel", channel, "outgoing"),
-        this.shot(channel),
-        { label: t("languages"), icon, run: () => this.languages("channel", channel) },
-        { label: t("manage"), icon: "res://ic_mana_settings", run: () => this.choose([
-          ...guild ? this.scopeOptions("guild", guild) : [],
-          this.ignore("channel", channel),
-          this.resetOption("channel", channel),
-          { label: t("ignoreList"), icon: "res://ic_mana_block", run: () => this.open("ignoreList") }
-        ]) },
-        { label: t("statusCache"), icon: "res://ic_mana_info", run: () => this.open("status") },
-        { label: t("allSettings"), icon: "res://ic_mana_settings", run: () => this.settingsPage() }
-      ]);
     }
     cacheSummary() {
       const { t, cache } = this.rt;
@@ -2057,23 +2046,36 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
     switchButton(title, value, change) {
       return { label: `${title} · ${this.rt.t(value ? "on" : "off")}`, primary: value, onPress: () => change(!value) };
     }
-    statusPage(channel) {
-      const { t, config, guilds, generation, mobile } = this.rt;
+    statusPage(requestedChannel) {
+      const { t, config, guilds, generation, mobile, activeEpoch, overridesReady } = this.rt;
       const rich = this.richPage;
-      const guild = guilds.get(channel);
-      const prefs = this.rt.preferences(channel);
-      const current = () => this.rt.valid(generation) && this.page === page;
-      const origin = { current, refresh: () => this.statusPage(channel) };
+      const channel = overridesReady ? requestedChannel : void 0;
+      const guild = channel && guilds.get(channel);
+      const current = () => this.page === page;
+      const origin = { current, refresh: () => this.statusPage(channel ?? this.rt.active), pending: 0 };
       const change = (run) => {
         if (!current()) return;
         run();
-        this.statusPage(channel);
+        origin.refresh();
       };
       const button = ({ run, ...spec }) => ({ ...spec, onPress: () => change(run) });
       const sections = [this.summary(channel)];
       const directions = ["incoming", "outgoing"];
-      if (!channel) sections.push({ type: rich ? "notice" : "text", title: t("general"), text: t("channelHint") });
+      if (!channel) sections.push({
+        type: rich ? "notice" : "text",
+        title: t("general"),
+        text: t(overridesReady ? "channelHint" : this.rt.account ? "storageError" : "noAccount")
+      });
+      if (!overridesReady) sections.push({ type: "buttons", buttons: [{
+        label: t("loadChannelSettings"),
+        onPress: () => {
+          if (!current()) return;
+          if (!this.rt.account) void this.rt.ensureAccount();
+          if (this.rt.ensureOverrides()) origin.refresh();
+        }
+      }] });
       if (channel) {
+        const prefs = this.rt.preferences(channel);
         const buttons = [];
         for (const key3 of directions) {
           const title = t(key3 === "incoming" ? "channelIn" : "channelOut");
@@ -2129,9 +2131,6 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
         { type: "code", title: t("cache"), text: this.cacheSummary() },
         { type: "buttons", buttons: [
           allSettings,
-          ...mobile && channel ? [{ label: t("menu"), onPress: () => {
-            if (current()) void this.quick(channel);
-          } }] : [],
           ...guild ? [{ label: t("serverSettings"), onPress: () => {
             if (current()) void this.choose(this.scopeOptions("guild", guild), void 0, origin);
           } }] : [],
@@ -2142,11 +2141,17 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
       );
       this.page?.close();
       const page = this.page = phoenix.ui.openPage({ title: t("status"), sections });
+      this.awaitingAccount = !this.rt.account;
+      if (channel && !guilds.has(channel)) {
+        void this.rt.resolveGuild(channel).then((resolved) => {
+          if (resolved && guilds.get(channel) && this.rt.valid(generation) && current() && !origin.pending && this.rt.active === channel && this.rt.activeEpoch === activeEpoch) origin.refresh();
+        });
+      }
     }
     settingsPage() {
-      const { t, config, controls: controls2, mobile, generation } = this.rt;
+      const { t, config, controls: controls2, mobile } = this.rt;
       const rich = this.richPage;
-      const current = () => this.rt.valid(generation) && this.page === page;
+      const current = () => this.page === page;
       const sections = mobile ? [this.summary()] : [];
       const group = (heading, keys, text = "") => {
         sections.push({ type: "text", title: heading, text });
@@ -2187,7 +2192,7 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
       const tool = (panel) => ({
         label: t(panel === "cache" ? "clear" : panel),
         onPress: () => {
-          if (current()) void this.open(panel, { current, refresh: () => this.settingsPage() });
+          if (current()) void this.open(panel, { current, refresh: () => this.settingsPage(), pending: 0 });
         }
       });
       const details = [
@@ -2206,6 +2211,7 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
       );
       this.page?.close();
       const page = this.page = phoenix.ui.openPage({ title: t("allSettings"), sections });
+      this.awaitingAccount = !this.rt.account;
     }
     channelTargets(channel, change) {
       const { t, config } = this.rt;
@@ -2250,18 +2256,27 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
     async open(panel, origin) {
       if (panel === "ignoreList") return this.ignoreList();
       const { t, config, active, cache, generation } = this.rt;
-      if (panel === "status") return this.quick(active, true);
+      if (panel === "status") return this.quick(active);
       if (panel === "export") {
         phoenix.ui.copy(this.rt.exportConfig());
         return this.rt.notify("copied");
       }
       if (panel === "cache") {
         const prefs = this.rt.preferences(active);
-        const index = await phoenix.ui.showSheet({
-          title: t("clear"),
-          text: this.cacheSummary(),
-          options: [t("channel"), t("currentLanguage"), t("expired"), t("account"), t("all")]
-        });
+        let index;
+        if (origin) origin.pending++;
+        try {
+          index = await phoenix.ui.showSheet({
+            title: t("clear"),
+            text: this.cacheSummary(),
+            options: [t("channel"), t("currentLanguage"), t("expired"), t("account"), t("all")]
+          });
+        } catch {
+          if (this.rt.valid(generation)) this.rt.notify("choiceFailed");
+          return;
+        } finally {
+          if (origin) origin.pending--;
+        }
         const scope = ["channel", "language", "expired", "account", "all"][index];
         if (!scope || !this.rt.valid(generation) || origin && !origin.current()) return;
         if (!this.rt.account && scope !== "all") return this.rt.notify("noAccount");
@@ -2699,7 +2714,7 @@ ${rt.mobile ? "" : "-# "}${footer}` : ""),
     if (phoenix.discord.onResponse) rt.handles.push(phoenix.discord.onResponse({ method: "GET", ...messagesFilter }, (response) => {
       const channel = channelOf(response.path);
       if (!channel || response.status !== 200) return;
-      if (!rt.mobile && !rt.account) void rt.ensureAccount();
+      if (!rt.account) void rt.ensureAccount();
       rt.track(channel);
       const epoch = rt.generation;
       const list = response.json();
@@ -2957,7 +2972,7 @@ ${rt.mobile ? "" : "-# "}${footer}` : ""),
     rt.handles.push(phoenix.discord.onRequest({ method: "POST", ...messagesFilter }, (req) => {
       const channel = channelOf(req.path);
       if (!channel || rt.disposed) return;
-      if (!rt.mobile && !rt.account) void rt.ensureAccount();
+      if (!rt.account) void rt.ensureAccount();
       const payload = req.json();
       if (!payload || typeof payload !== "object" || payload.content != null && typeof payload.content !== "string") return;
       if (bypass.delete(repostToken(channel, payload))) return;

@@ -180,8 +180,32 @@ for (const failure of ["null", "rejection"]) {
     });
 }
 
-test("desktop events can probe immediately during backoff without overlapping an in-flight lookup", async () => {
-    const h = mock("macos");
+test("iOS READY supersedes stale locale details from a pending me probe", async () => {
+    const h = mock("ios");
+    const me = Promise.withResolvers();
+    h.api.discord.me = () => me.promise;
+    launch(h);
+    h.hooks.ready({ user: { id: "300", locale: "ko-KR" } });
+    me.resolve({ id: "300", locale: "en-US" });
+    await drain();
+    assert.equal(h.hooks.schema.incoming.title, "받은 메시지 자동 번역");
+    h.hooks.unload();
+});
+
+test("iOS retries rejected startup discovery without waiting for a UI event", async () => {
+    const h = mock("ios");
+    h.api.discord.me = async () => { throw Error("not synced"); };
+    launch(h);
+    await drain();
+    h.api.discord.me = async () => ({ id: "300", locale: "ko-KR" });
+    h.time.advance(250);
+    await drain();
+    assert.equal(h.hooks.schema.incoming.title, "받은 메시지 자동 번역");
+    h.hooks.unload();
+});
+
+for (const platform of ["macos", "ios"]) test(`${platform} events can probe immediately during backoff without overlapping an in-flight lookup`, async () => {
+    const h = mock(platform);
     const probes = [];
     h.api.discord.me = () => {
         const probe = Promise.withResolvers();
@@ -190,7 +214,8 @@ test("desktop events can probe immediately during backoff without overlapping an
     };
     launch(h);
     const triggers = [
-        () => h.hooks.ready({ user: { id: "300" } }),
+        platform === "macos" ? () => h.hooks.ready({ user: { id: "300" } }) :
+            () => h.hooks.composer.onPress({ channelId: "10", currentUserId: null }),
         () => h.view("10"),
         () => h.send({ content: "Hello" }),
         () => h.hooks.command.execute("status", { channelId: "10" })

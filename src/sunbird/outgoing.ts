@@ -181,7 +181,7 @@ export function outgoing(rt: Runtime, controls: Controls) {
     rt.handles.push(phoenix.discord.onRequest({ method: "POST", ...messagesFilter }, req => {
         const channel = channelOf(req.path);
         if (!channel || rt.disposed) return;
-        if (!rt.mobile && !rt.account) void rt.ensureAccount();
+        if (!rt.account) void rt.ensureAccount();
         const payload = req.json<Payload>();
         if (!payload || typeof payload !== "object" || (payload.content != null && typeof payload.content !== "string")) return;
         if (bypass.delete(repostToken(channel, payload))) return;

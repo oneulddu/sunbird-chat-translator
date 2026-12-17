@@ -420,7 +420,7 @@ export function incoming(rt: Runtime, controls: Controls) {
     if (phoenix.discord.onResponse) rt.handles.push(phoenix.discord.onResponse({ method: "GET", ...messagesFilter }, response => {
         const channel = channelOf(response.path);
         if (!channel || response.status !== 200) return;
-        if (!rt.mobile && !rt.account) void rt.ensureAccount();
+        if (!rt.account) void rt.ensureAccount();
         rt.track(channel);
         const epoch = rt.generation;
         const list = response.json<Message[]>();
