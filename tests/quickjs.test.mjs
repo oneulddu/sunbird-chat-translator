@@ -13,7 +13,7 @@ test("Sunbird sees the required plugin metadata before the first executable line
         if (match) metadata[match[1]] = match[2];
     }
     assert.deepEqual(metadata, {
-        name: "ChatTranslator", description: "Chat translation for Discord Phoenix on macOS and iOS", version: "1.0.1",
+        name: "ChatTranslator", description: "Chat translation for Discord Phoenix on macOS and iOS", version: "1.0.2",
         author: "oneulffu", permissions: "gateway http messages discord"
     });
 });
@@ -35,6 +35,7 @@ test("real frozen QuickJS evaluates the bundle, renders, previews, persists and 
             ${clock}
             ${mock}
             const host = mock("ios");
+            host.api.ui.openPage = () => { throw Error("no active navigator"); };
             for (const name of Object.getOwnPropertyNames(globalThis)) {
                 const proto = globalThis[name]?.prototype;
                 if (proto) Object.freeze(proto);
@@ -49,8 +50,18 @@ test("real frozen QuickJS evaluates the bundle, renders, previews, persists and 
         evaluate(`host.hooks.messageCreate(host.fullMessage("2", "Hello"))`);
         drain();
         assert.equal(evaluate(`host.updates[0].content`), "안녕");
-        evaluate(`host.hooks.composer.onPress({ channelId: "10" }); host.answers.push(0);`);
-        assert.equal(evaluate(`host.hooks.page.sections[0].type`), "text");
+        evaluate(`host.hooks.composer.onPress({ channelId: "10" });`);
+        assert.equal(evaluate(`host.sheets[0].title`), "Quick settings and status");
+        evaluate(`
+            host.answers.push(host.sheets[0].options.findIndex(item => item.label === "All settings"));
+            host.hooks.schema.status.onPress();
+        `);
+        drain();
+        assert.equal(evaluate(`host.sheets.at(-1).title`), "All settings");
+        evaluate(`host.hooks.schema.ignoreList.onPress()`);
+        drain();
+        assert.equal(evaluate(`host.sheets.at(-1).title`), "Ignore list");
+        evaluate(`host.answers.push(0)`);
         assert.equal(evaluate(`host.send({ content: "Goodbye" })`), false);
         drain();
         assert.equal(evaluate(`host.posts[0].content`), "잘 가");

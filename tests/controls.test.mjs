@@ -8,6 +8,21 @@ const row = (h, title) => h.hooks.page.sections.find(section => section.title ==
 
 const stableMac = settings => start("macos", { locale: "ko", ...settings }, { richPage: false });
 
+const labels = h => h.sheets.at(-1).options.map(item => item.label ?? item);
+function mobileMenu(h) {
+    h.api.ui.openPage = () => { throw Error("no active navigator"); };
+    let answer = Promise.withResolvers();
+    h.answers.push(answer.promise);
+    return async label => {
+        const index = labels(h).indexOf(label);
+        assert.notEqual(index, -1, label);
+        answer.resolve(index);
+        answer = Promise.withResolvers();
+        h.answers.push(answer.promise);
+        await drain();
+    };
+}
+
 test("stable macOS Quick settings reopens after a nested channel language choice", async () => {
     const h = await stableMac({ locale: "en" });
     h.view("10");
@@ -207,24 +222,30 @@ test("All settings redraws originals without replacing the body again or request
     h.hooks.unload();
 });
 
-test("mobile status opens portable All settings with global buttons and choice sheets", async () => {
-    const h = await start("ios", { locale: "ko" });
+test("mobile All settings edits global options, exports without keys and returns to quick settings", async () => {
+    const h = await start("ios", { locale: "ko", azureKey: "fixture" });
+    const tap = mobileMenu(h);
     h.hooks.schema.status.onPress();
-    button(h, "전체 설정").onPress();
-    assert.equal(h.hooks.page.title, "전체 설정");
-    assert.ok(h.hooks.page.sections.every(section => ["text", "code", "buttons"].includes(section.type)));
-    assert.match(row(h, "API 키 및 제한").text, /DeepL API 키: 미설정/);
-    button(h, "전체 수신 자동 번역 · 켜짐").onPress();
+    await tap("전체 설정");
+    assert.equal(h.sheets.at(-1).title, "전체 설정");
+    assert.match(h.sheets.at(-1).text, /DeepL API 키: 미설정/);
+    assert.doesNotMatch(h.sheets.at(-1).text, /fixture/);
+    await tap("전체 수신 자동 번역 · 켜짐");
     assert.equal(h.values.incoming, false);
-    h.answers.push(1);
-    button(h, "모바일 전송 방식 · 답장·첨부 유지").onPress();
-    await drain();
-    assert.ok(button(h, "모바일 전송 방식 · 텍스트만 전송 (답장·첨부 손실)"));
-    button(h, "코드 블록 제외 · 켜짐").onPress();
-    button(h, "키를 제외한 설정 복사").onPress();
+    await tap("모바일 전송 방식 · 답장·첨부 유지");
+    await tap("텍스트만 전송 (답장·첨부 손실)");
+    assert.ok(labels(h).includes("모바일 전송 방식 · 텍스트만 전송 (답장·첨부 손실)"));
+    await tap("번역 서비스 · Google Translate");
+    await tap("DeepL Free");
+    assert.ok(labels(h).includes("DeepL 사용량"));
+    await tap("코드 블록 제외 · 켜짐");
+    await tap("키를 제외한 설정 복사");
+    assert.doesNotMatch(h.copies[0], /fixture/);
     const saved = JSON.parse(h.copies[0]);
     assert.equal(saved.skipCode, false);
     assert.equal(saved.mobileMode, "send");
+    await tap("빠른 설정으로 돌아가기");
+    assert.equal(h.sheets.at(-1).title, "빠른 설정 및 상태");
     h.hooks.unload();
 });
 
@@ -289,10 +310,10 @@ test("mobile quick settings and slash commands manage ignores, using IDs when SQ
     h.hooks.command.execute("ignore user 200", ctx);
     h.hooks.messageCreate(h.message("1", "Hello"));
     h.api.stores.sql = async () => { throw Error("no table"); };
+    const tap = mobileMenu(h);
     h.hooks.composer.onPress(ctx);
-    button(h, "Ignore list").onPress();
-    await drain();
-    assert.ok(h.hooks.page.sections.some(section => section.text === "200"));
+    await tap("Ignore list");
+    assert.ok(labels(h).some(label => label.endsWith(" · 200")));
     assert.deepEqual(h.requests, []);
     h.hooks.command.execute("unignore user 200", ctx);
     h.hooks.messageCreate(h.message("2", "Hello"));
@@ -450,34 +471,32 @@ for (const entry of ["status", "composer"]) test(`desktop ${entry} before the fi
     h.hooks.unload();
 });
 
-for (const active of [true, false]) test(`mobile status toggles global translation ${active ? "with" : "without"} a channel`, async () => {
+test("mobile status without a channel shows a hint, cache stats and global toggles", async () => {
     const h = await start("ios", { locale: "ko", outgoing: false });
-    if (active) h.view("10");
+    const tap = mobileMenu(h);
     h.hooks.schema.status.onPress();
-    await drain();
-    button(h, "전체 수신 자동 번역 · 켜짐").onPress();
-    button(h, "전체 발신 자동 번역 · 꺼짐").onPress();
+    assert.equal(h.sheets[0].monospace, false);
+    assert.match(h.sheets[0].text, /채널을 열면/);
+    assert.match(h.sheets[0].text, /항목: 0 · 만료됨: 0/);
+    await tap("전체 수신 자동 번역 · 켜짐");
+    await tap("전체 발신 자동 번역 · 꺼짐");
     assert.deepEqual([h.values.incoming, h.values.outgoing], [false, true]);
-    assert.ok(button(h, "전체 수신 자동 번역 · 꺼짐"));
-    assert.ok(button(h, "전체 발신 자동 번역 · 켜짐"));
-    if (active) {
-        assert.ok(button(h, "이 채널 수신 자동 번역 · 꺼짐"));
-        assert.ok(button(h, "이 채널 발신 자동 번역 · 켜짐"));
-    }
+    assert.ok(labels(h).includes("전체 수신 자동 번역 · 꺼짐"));
+    assert.ok(labels(h).includes("전체 발신 자동 번역 · 켜짐"));
     h.hooks.unload();
 });
 
 test("mobile status offers direct channel toggles and refreshes their labels", async () => {
     const h = await start("ios", { locale: "ko", outgoing: false });
     h.view("10");
+    const tap = mobileMenu(h);
     h.hooks.schema.status.onPress();
-    await drain();
-    button(h, "이 채널 수신 자동 번역 · 켜짐").onPress();
-    button(h, "이 채널 발신 자동 번역 · 꺼짐").onPress();
-    assert.ok(button(h, "이 채널 수신 자동 번역 · 꺼짐"));
-    assert.ok(button(h, "이 채널 발신 자동 번역 · 켜짐"));
-    assert.ok(button(h, "전체 설정"));
-    assert.ok(button(h, "캐시 삭제"));
+    await tap("이 채널 수신 자동 번역 · 켜짐");
+    await tap("이 채널 발신 자동 번역 · 꺼짐");
+    assert.ok(labels(h).includes("이 채널 수신 자동 번역 · 꺼짐"));
+    assert.ok(labels(h).includes("이 채널 발신 자동 번역 · 켜짐"));
+    assert.ok(labels(h).includes("전체 설정"));
+    assert.ok(labels(h).includes("캐시 삭제"));
     assert.deepEqual(h.disk.get("ct:overrides:100"), { "channel:10": { incoming: false, outgoing: true } });
     h.hooks.unload();
 });
@@ -513,20 +532,65 @@ test("quick menu applies guild defaults, channel language and toggle overrides t
     assert.equal(h.send({ content: "Goodbye" }, "10"), undefined);
     h.hooks.unload();
 });
-test("iOS composer opens before guild lookup and adds server controls when it resolves", async () => {
+test("iOS composer opens immediately and looks up the guild only on Server settings", async () => {
     const h = await start("ios");
+    const tap = mobileMenu(h);
     const lookup = Promise.withResolvers();
-    h.api.stores.sql = () => lookup.promise;
+    let queried = false;
+    h.api.stores.sql = () => { queried = true; return lookup.promise; };
     h.hooks.composer.onPress({ channelId: "10" });
-    assert.equal(h.hooks.page.title, "Quick settings and status");
-    assert.equal(button(h, "Server settings"), undefined);
+    assert.equal(h.sheets[0].title, "Quick settings and status");
+    assert.equal(queried, false);
+    h.view("10");
+    await tap("Server settings");
+    assert.equal(queried, true);
     lookup.resolve([{ k: "11:10" }]);
     await drain();
-    assert.ok(button(h, "Server settings"));
-    h.answers.push(0);
-    button(h, "Server settings").onPress();
-    await drain();
+    await tap("Server Auto-translate incoming · On");
     assert.deepEqual(h.disk.get("ct:overrides:100"), { "guild:11": { incoming: false } });
+    assert.ok(labels(h).includes("Auto-translate incoming in this channel · Off"));
+    h.hooks.unload();
+});
+
+test("iOS outgoing action disables the displayed On state despite late inherited server settings", async () => {
+    const h = mock("ios");
+    h.disk.set("ct:overrides:100", { "guild:11": { outgoing: false } });
+    launch(h);
+    await drain();
+    const tap = mobileMenu(h);
+    h.hooks.composer.onPress({ channelId: "10" });
+    h.hooks.guildCreate({ id: "11", channels: [{ id: "10" }] });
+    await tap("Auto-translate outgoing in this channel · On");
+    assert.equal(h.disk.get("ct:overrides:100")["channel:10"].outgoing, false);
+    h.hooks.unload();
+});
+
+test("iOS switching channels invalidates a pending server action", async () => {
+    const h = await start("ios");
+    h.hooks.guildCreate({ id: "11", channels: [{ id: "10" }] });
+    const tap = mobileMenu(h);
+    h.hooks.composer.onPress({ channelId: "10" });
+    await tap("Server settings");
+    h.view("20");
+    await tap("Server Auto-translate incoming · On");
+    assert.equal(h.disk.has("ct:overrides:100"), false);
+    assert.equal(h.sheets.length, 2);
+    h.hooks.unload();
+});
+
+test("iOS connection completion cannot reopen Quick after switching channels", async () => {
+    const h = await start("ios");
+    const response = Promise.withResolvers();
+    const fetch = h.api.fetch;
+    h.api.fetch = url => response.promise.then(() => fetch(url));
+    const tap = mobileMenu(h);
+    h.hooks.composer.onPress({ channelId: "10" });
+    await tap("Test connection");
+    h.view("20");
+    response.resolve();
+    await drain();
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.sheets.length, 1);
     h.hooks.unload();
 });
 
@@ -534,59 +598,93 @@ for (const destination of ["20", "10"]) test(`late iOS guild lookup cannot reope
     const h = await start("ios");
     const lookup = Promise.withResolvers();
     h.api.stores.sql = () => lookup.promise;
+    const tap = mobileMenu(h);
     h.hooks.composer.onPress({ channelId: "10" });
-    const initial = h.hooks.page;
+    await tap("Server settings");
     h.view("20");
     if (destination === "10") h.view("10");
     lookup.resolve([{ k: "11:10" }]);
     await drain();
-    assert.equal(h.hooks.page, initial);
+    assert.equal(h.sheets.length, 1);
     h.hooks.unload();
 });
 
-for (const action of ["Change channel languages…", "Clear cache"]) {
-    test(`iOS guild resolution preserves a pending ${action} selection`, async () => {
-        const h = await start("ios");
-        const lookup = Promise.withResolvers();
-        const selection = Promise.withResolvers();
-        h.api.stores.sql = () => lookup.promise;
-        h.hooks.composer.onPress({ channelId: "10" });
-        const initial = h.hooks.page;
-        h.answers.push(selection.promise);
-        button(h, action).onPress();
-        lookup.resolve([{ k: "11:10" }]);
-        await drain();
-        assert.equal(h.hooks.page, initial);
-        assert.equal(initial.closed, false);
-        const cache = action === "Clear cache";
-        selection.resolve(cache ? 0 : h.sheets[0].options.findIndex(item => item.label === "Set Korean"));
-        await drain();
-        if (cache) assert.equal(h.notices.at(-1), "Cache cleared");
-        else assert.deepEqual(h.disk.get("ct:overrides:100"), { "channel:10": { inTo: "ko" } });
-        assert.ok(button(h, "Server settings"));
-        h.hooks.unload();
-    });
-}
+test("iOS nested language selection, Set Korean and clearing cache return to the channel sheet", async () => {
+    const h = await start("ios");
+    const tap = mobileMenu(h);
+    h.hooks.composer.onPress({ channelId: "10" });
+    await tap("Change channel languages…");
+    await tap("Incoming language · Korean");
+    await tap("Japanese");
+    assert.match(h.sheets.at(-1).text, /Detect language → Japanese/);
+    await tap("Set Korean");
+    assert.deepEqual(h.disk.get("ct:overrides:100"), { "channel:10": { inTo: "ko" } });
+    await tap("Clear cache");
+    await tap("Channel");
+    assert.equal(h.notices.at(-1), "Cache cleared");
+    assert.equal(h.sheets.at(-1).title, "Quick settings and status");
+    h.hooks.unload();
+});
 
 test("late iOS guild resolution leaves All settings open", async () => {
     const h = await start("ios");
     const lookup = Promise.withResolvers();
     h.api.stores.sql = () => lookup.promise;
+    const tap = mobileMenu(h);
     h.hooks.composer.onPress({ channelId: "10" });
-    button(h, "All settings").onPress();
+    await tap("Server settings");
+    h.hooks.schema.status.onPress();
+    await tap("All settings");
     lookup.resolve([{ k: "11:10" }]);
     await drain();
-    assert.equal(h.hooks.page.title, "All settings");
-    assert.equal(h.hooks.page.closed, false);
+    assert.equal(h.sheets.at(-1).title, "All settings");
     h.hooks.unload();
 });
 
-test("iOS composer without a channel opens writable global settings", async () => {
-    const h = await start("ios", { locale: "ko" });
-    h.hooks.composer.onPress({ channelId: null });
-    assert.match(row(h, "일반").text, /채널을 열면/);
-    button(h, "전체 수신 자동 번역 · 켜짐").onPress();
-    assert.equal(h.values.incoming, false);
+test("iOS /ct and /ct status open quick sheets once and respect dismissal", async () => {
+    const h = await start("ios");
+    h.api.ui.openPage = () => {};
+    for (const command of ["", "status"]) {
+        await h.hooks.command.execute(command, { channelId: "10" });
+        await drain();
+    }
+    assert.deepEqual(h.sheets.map(item => item.title), ["Quick settings and status", "Quick settings and status"]);
+    h.hooks.unload();
+});
+
+test("iOS Ignore list resolves names and allows removing one or clearing the rest", async () => {
+    const h = await start("ios");
+    const tap = mobileMenu(h);
+    h.users.set("200", { global_name: "Reader" });
+    for (const id of ["200", "201"]) h.hooks.command.execute(`ignore user ${id}`, { channelId: "10" });
+    h.hooks.schema.ignoreList.onPress();
+    await drain();
+    assert.match(h.sheets[0].text, /\/ct ignore/);
+    assert.equal(h.sheets[0].monospace, false);
+    await tap("Stop ignoring · Author · Reader · 200");
+    assert.deepEqual(h.disk.get("ct:overrides:100"), { "user:201": { ignored: true } });
+    await tap("Clear all ignores for this account");
+    assert.deepEqual(h.disk.get("ct:overrides:100"), {});
+    assert.match(h.sheets.at(-1).text, /No ignored entries/);
+    h.hooks.unload();
+});
+
+test("iOS unchanged buttons survive view changes; only the affected button redraws", async () => {
+    const h = await start("ios");
+    h.draws.length = 0;
+    h.view("10");
+    h.view("20");
+    h.hooks.guildCreate({ id: "11", channels: [{ id: "20" }] });
+    await drain();
+    const buttons = () => h.draws.filter(item => item?.label);
+    assert.deepEqual(buttons(), []);
+    const tap = mobileMenu(h);
+    h.hooks.schema.status.onPress();
+    await tap("Auto-translate incoming in this channel · On");
+    assert.deepEqual(buttons().map(item => item.tint), [null]);
+    h.draws.length = 0;
+    await tap("Auto-translate outgoing in this channel · On");
+    assert.deepEqual(buttons().map(item => item.label), ["Translator options…"]);
     h.hooks.unload();
 });
 
@@ -596,27 +694,28 @@ test("iOS quick settings waits for saved channel overrides before showing outgoi
     h.api.discord.me = async () => null;
     launch(h);
     await drain();
-    h.hooks.composer.onPress({ channelId: "10", currentUserId: null });
-    assert.equal(h.hooks.page.title, "Quick settings and status");
-    assert.equal(row(h, "General").text, "Waiting for Discord account.");
-    assert.doesNotMatch(row(h, "Google Translate").text, /Channel: 10/);
-    assert.deepEqual(buttonsOn(h).map(item => item.label).sort(), [
+    const tap = mobileMenu(h);
+    h.view("10");
+    h.hooks.schema.status.onPress();
+    assert.equal(h.sheets[0].title, "Quick settings and status");
+    assert.match(h.sheets[0].text, /Waiting for Discord account/);
+    assert.doesNotMatch(h.sheets[0].text, /Channel: 10/);
+    assert.deepEqual(labels(h).sort(), [
         "Load channel settings", "Global received auto-translate · On", "Global sent auto-translate · On",
         "All settings", "Ignore list", "Test connection", "Clear cache"
     ].sort());
-    button(h, "Load channel settings").onPress();
+    await tap("Load channel settings");
     assert.equal(h.notices.at(-1), "Waiting for Discord account.");
     assert.deepEqual(h.queries, []);
-    const quick = h.hooks.page;
+    h.hooks.schema.status.onPress();
     await drain();
     h.api.discord.me = async () => ({ id: "300" });
     h.time.advance(500);
     await drain();
-    assert.equal(h.hooks.page, quick);
-    assert.equal(quick.closed, false);
-    button(h, "Load channel settings").onPress();
-    assert.equal(button(h, "Auto-translate outgoing in this channel · Off").primary, false);
-    button(h, "Auto-translate incoming in this channel · On").onPress();
+    assert.equal(h.sheets.length, 2);
+    await tap("Load channel settings");
+    assert.ok(labels(h).includes("Auto-translate outgoing in this channel · Off"));
+    await tap("Auto-translate incoming in this channel · On");
     assert.deepEqual(h.disk.get("ct:overrides:300"), { "channel:10": { incoming: false, outgoing: false } });
     h.hooks.unload();
 });
@@ -632,17 +731,19 @@ test("iOS retries unread overrides before exposing saved channel settings", asyn
     launch(h);
     await drain();
     h.hooks.guildCreate({ id: "11", channels: [{ id: "10" }] });
+    const tap = mobileMenu(h);
     h.hooks.composer.onPress({ channelId: "10" });
-    const initial = h.hooks.page;
-    assert.equal(row(h, "일반").text, "번역기 저장소에 접근하지 못했습니다.");
-    assert.equal(button(h, "서버 설정"), undefined);
-    button(h, "채널 설정 불러오기").onPress();
+    assert.match(h.sheets[0].text, /번역기 저장소에 접근하지 못했습니다/);
+    assert.ok(!labels(h).includes("서버 설정"));
+    await tap("채널 설정 불러오기");
     assert.equal(h.notices.at(-1), "번역기 저장소에 접근하지 못했습니다.");
-    assert.equal(h.hooks.page, initial);
+    h.hooks.schema.status.onPress();
     h.api.storage.get = read;
-    button(h, "채널 설정 불러오기").onPress();
-    assert.ok(button(h, "서버 설정"));
-    assert.equal(button(h, "이 채널 발신 자동 번역 · 꺼짐").primary, false);
+    h.draws.length = 0;
+    await tap("채널 설정 불러오기");
+    assert.ok(labels(h).includes("서버 설정"));
+    assert.ok(labels(h).includes("이 채널 발신 자동 번역 · 꺼짐"));
+    assert.deepEqual(h.draws.filter(item => item?.label), [{ label: "번역 설정…", tint: null }]);
     h.hooks.unload();
 });
 
@@ -651,14 +752,14 @@ test("iOS All settings remains open and interactive after initial account discov
     const me = Promise.withResolvers();
     h.api.discord.me = () => me.promise;
     launch(h);
+    const tap = mobileMenu(h);
     h.hooks.composer.onPress({ channelId: "10", currentUserId: null });
-    button(h, "All settings").onPress();
-    const settings = h.hooks.page;
+    await tap("All settings");
+    const settings = h.sheets.at(-1);
     me.resolve({ id: "300" });
     await drain();
-    assert.equal(h.hooks.page, settings);
-    assert.equal(settings.closed, false);
-    button(h, "Global received auto-translate · On").onPress();
+    assert.equal(h.sheets.at(-1), settings);
+    await tap("Global received auto-translate · On");
     assert.equal(h.values.incoming, false);
     h.hooks.unload();
 });
@@ -668,47 +769,54 @@ test("iOS account recovery after a channel switch does not reopen old quick sett
     const me = Promise.withResolvers();
     h.api.discord.me = () => me.promise;
     launch(h);
+    const tap = mobileMenu(h);
     h.hooks.composer.onPress({ channelId: "10", currentUserId: null });
-    const initial = h.hooks.page;
     h.view("20");
     me.resolve({ id: "300" });
     await drain();
-    assert.equal(h.hooks.page, initial);
-    assert.equal(initial.closed, false);
-    button(h, "Load channel settings").onPress();
-    button(h, "Ignore this channel").onPress();
+    assert.equal(h.sheets.length, 1);
+    await tap("Load channel settings");
+    await tap("Ignore this channel");
     assert.deepEqual(h.disk.get("ct:overrides:300"), { "channel:20": { ignored: true } });
     h.hooks.unload();
 });
 
-test("iOS choice rejection reports a safe error without interrupting page navigation", async () => {
+test("iOS pending channel actions cannot change the next account", async () => {
     const h = await start("ios");
-    h.api.ui.choose = async () => { throw Error("host details"); };
+    const tap = mobileMenu(h);
     h.hooks.composer.onPress({ channelId: "10" });
-    button(h, "Change channel languages…").onPress();
+    h.hooks.ready({ user: { id: "300" } });
+    await tap("Ignore this channel");
+    assert.equal(h.disk.has("ct:overrides:300"), false);
+    assert.equal(h.sheets.length, 1);
+    h.hooks.unload();
+});
+
+for (const method of ["showSheet", "choose"]) test(`iOS ${method} rejection reports a safe error`, async () => {
+    const h = await start("ios");
+    const tap = mobileMenu(h);
+    h.api.ui[method] = async () => { throw Error("host details"); };
+    h.hooks.composer.onPress({ channelId: "10" });
+    if (method === "choose") await tap("Change channel languages…");
     await drain();
     assert.deepEqual(h.notices, ["Could not open the selection menu."]);
-    button(h, "All settings").onPress();
-    assert.equal(h.hooks.page.title, "All settings");
     h.hooks.unload();
 });
 
 test("iOS groups channel and server controls with localized effective languages", async () => {
     const h = await start("ios", { locale: "ko", service: "deepl", outTo: "EN-GB" });
     h.hooks.guildCreate({ id: "11", channels: [{ id: "10" }] });
+    const tap = mobileMenu(h);
     h.hooks.composer.onPress({ channelId: "10" });
-    assert.equal(h.hooks.page.title, "빠른 설정 및 상태");
-    assert.ok(button(h, "이 채널 무시").danger);
-    button(h, "채널 언어 설정…").onPress();
-    await drain();
-    assert.equal(h.sheets[0].options[1].label, "수신 번역 언어 · 한국어");
-    h.answers.push(2);
-    button(h, "서버 설정").onPress();
-    await drain();
-    assert.ok(h.sheets[1].options.every(item => item.icon.startsWith("res://ic_mana_")));
-    assert.equal(h.sheets[2].options[3].label, "발신 번역 언어 · 영어 (영국)");
-    button(h, "전체 설정").onPress();
-    assert.equal(h.hooks.page.title, "전체 설정");
+    assert.equal(h.sheets[0].title, "빠른 설정 및 상태");
+    assert.ok(h.sheets[0].options.find(item => item.label === "이 채널 무시").danger);
+    await tap("채널 언어 설정…");
+    assert.ok(labels(h).includes("수신 번역 언어 · 한국어"));
+    await tap("한국어로 설정");
+    await tap("서버 설정");
+    assert.ok(h.sheets.at(-1).options.every(item => item.icon.startsWith("res://ic_mana_")));
+    await tap("서버 언어 변경…");
+    assert.ok(labels(h).includes("발신 번역 언어 · 영어 (영국)"));
     h.hooks.unload();
 });
 
@@ -862,7 +970,7 @@ test("Korean account locale updates portable settings and message actions", asyn
     h.hooks.schema.status.onPress();
     assert.equal(h.hooks.schema.incoming.title, "받은 메시지 자동 번역");
     assert.ok(h.actions.some(item => item.label === "번역하기"));
-    assert.match(row(h, "일반").text, /채널을 열면/);
+    assert.match(h.sheets.at(-1).text, /채널을 열면/);
     h.hooks.unload();
 });
 

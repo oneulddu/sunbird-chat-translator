@@ -34,6 +34,7 @@ export class Runtime {
     account = "";
     active = "";
     activeEpoch = 0;
+    channelEpoch = 0;
     private viewResolution?: (channel: string) => void;
     generation = 0;
     disposed = false;
@@ -164,6 +165,7 @@ export class Runtime {
             this.cancelDiscovery();
             if (this.account) {
                 this.guilds.clear();
+                if (this.active) this.channelEpoch++;
                 this.active = "";
                 this.activeEpoch++;
             }
@@ -239,6 +241,7 @@ export class Runtime {
     private changeView(channel: string) {
         this.activeEpoch++;
         if (this.active !== channel) {
+            this.channelEpoch++;
             this.active = channel;
             this.uiRefresh();
         }
@@ -306,7 +309,8 @@ export class Runtime {
         }
         if (!this.overridesLoaded) {
             this.loadOverrides(this.account);
-            if (!this.overridesLoaded) this.notify("storageError");
+            if (this.overridesLoaded) this.uiRefresh();
+            else this.notify("storageError");
         }
         return this.overridesLoaded;
     }

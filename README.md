@@ -1,4 +1,4 @@
-# ChatTranslator 1.0.1
+# ChatTranslator 1.0.2
 
 Discord Phoenix(macOS · iOS)에서 쓰는 **Sunbird용 채팅 번역 플러그인**입니다.
 

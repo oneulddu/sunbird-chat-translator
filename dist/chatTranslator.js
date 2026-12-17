@@ -1,6 +1,6 @@
 // @name ChatTranslator
 // @description Chat translation for Discord Phoenix on macOS and iOS
-// @version 1.0.1
+// @version 1.0.2
 // @author oneulffu
 // @permissions gateway http messages discord
 "use strict";
@@ -1403,6 +1403,7 @@ WO|Wolof|월로프어`;
     account = "";
     active = "";
     activeEpoch = 0;
+    channelEpoch = 0;
     viewResolution;
     generation = 0;
     disposed = false;
@@ -1564,6 +1565,7 @@ WO|Wolof|월로프어`;
         this.cancelDiscovery();
         if (this.account) {
           this.guilds.clear();
+          if (this.active) this.channelEpoch++;
           this.active = "";
           this.activeEpoch++;
         }
@@ -1630,6 +1632,7 @@ WO|Wolof|월로프어`;
     changeView(channel) {
       this.activeEpoch++;
       if (this.active !== channel) {
+        this.channelEpoch++;
         this.active = channel;
         this.uiRefresh();
       }
@@ -1703,7 +1706,8 @@ WO|Wolof|월로프어`;
       }
       if (!this.overridesLoaded) {
         this.loadOverrides(this.account);
-        if (!this.overridesLoaded) this.notify("storageError");
+        if (this.overridesLoaded) this.uiRefresh();
+        else this.notify("storageError");
       }
       return this.overridesLoaded;
     }
@@ -1798,6 +1802,8 @@ WO|Wolof|월로프어`;
     }
     header;
     composer;
+    buttonState = /* @__PURE__ */ new Map();
+    sheet;
     page;
     awaitingAccount = false;
     shortcuts = [];
@@ -1823,6 +1829,7 @@ WO|Wolof|월로프어`;
         const pending = this.awaitingAccount;
         this.awaitingAccount = false;
         if (pending && rt.account && !rt.disposed) return;
+        this.sheet = void 0;
         this.page?.close();
         this.page = void 0;
       });
@@ -1862,30 +1869,46 @@ WO|Wolof|월로프어`;
         }
       }
       const { incoming: incoming2, outgoing: outgoing2 } = this.rt.preferences(active);
-      this.header.update?.({ label: `${t("incoming")} · ${t(incoming2 ? "on" : "off")}`, tint: incoming2 ? enabledTint : null });
-      this.composer.update?.({
+      this.updateButton(this.header, { label: `${t("incoming")} · ${t(incoming2 ? "on" : "off")}`, tint: incoming2 ? enabledTint : null });
+      this.updateButton(this.composer, {
         label: `${t("menu")}${once.has(active) ? " · 1×" : ""}`,
         tint: once.has(active) ? oneShotTint : outgoing2 ? enabledTint : null
       });
     }
+    updateButton(button, patch) {
+      const previous = this.buttonState.get(button);
+      if (previous && previous.label === patch.label && previous.tint === patch.tint) return;
+      button.update?.(patch);
+      this.buttonState.set(button, patch);
+    }
     removeShortcuts() {
       for (const remove of this.shortcuts.splice(0)) remove();
     }
-    async choose(options, current = () => true, origin) {
+    async choose(options, current = () => true, origin, sheet) {
       const epoch = this.rt.generation;
+      const valid = () => origin && this.rt.mobile ? origin.current() : this.rt.valid(epoch) && (!origin || origin.current());
       let index;
       if (origin) origin.pending++;
       try {
-        index = await phoenix.ui.choose({ title: "ChatTranslator", options: options.map(({ run, ...item }) => item) });
+        const items = options.map(({ run, ...item }) => item);
+        index = await (sheet ? phoenix.ui.showSheet({ ...sheet, monospace: false, options: items }) : phoenix.ui.choose({ title: "ChatTranslator", options: items }));
       } catch {
-        if (this.rt.valid(epoch)) this.rt.notify("choiceFailed");
+        if (valid()) this.rt.notify("choiceFailed");
         return;
       } finally {
         if (origin) origin.pending--;
       }
-      if (!this.rt.valid(epoch) || !current() || origin && !origin.current()) return;
-      options[index]?.run(origin);
-      if (origin && this.rt.generation !== epoch && !this.rt.disposed && !this.page) origin.refresh();
+      if (!valid() || !current() || !options[index]) return;
+      const before = this.rt.generation;
+      options[index].run(origin);
+      if (origin && this.rt.generation !== before && !this.rt.disposed && !this.page) origin.refresh();
+    }
+    mobileSheet(title, text, options, refresh, channelEpoch) {
+      this.awaitingAccount = !this.rt.account;
+      const current = () => this.sheet === origin && (channelEpoch === void 0 || channelEpoch === this.rt.channelEpoch);
+      const origin = { current, refresh, pending: 0 };
+      this.sheet = origin;
+      void this.choose(options, void 0, origin, { title, text });
     }
     ignore(scope, id) {
       const { overrides, t } = this.rt;
@@ -1905,10 +1928,28 @@ WO|Wolof|월로프어`;
     }
     async ignoreList() {
       if (!this.rt.ensureOverrides()) return;
+      if (this.rt.mobile) this.sheet = void 0;
       const { generation, t, overrides } = this.rt;
       const entries = scopes.flatMap((scope) => Object.keys(overrides).filter((key3) => key3.startsWith(`${scope}:`) && overrides[key3].ignored).map((key3) => ({ scope, id: key3.slice(scope.length + 1) })));
       const names2 = await Promise.all(entries.map(({ scope, id }) => displayName(scope, id)));
       if (!this.rt.valid(generation)) return;
+      if (this.rt.mobile) {
+        if (this.sheet) return;
+        const options = entries.map(({ scope, id }, i) => ({
+          label: `${t("unignore")} · ${t(scope)} · ${names2[i]}`,
+          run: () => this.editIgnore(scope, id, false)
+        }));
+        if (entries.length) options.push({ label: t("clearIgnores"), danger: true, run: () => this.rt.clearIgnores() });
+        this.mobileSheet(
+          t("ignoreList"),
+          t("ignoreHelp") + (entries.length ? "" : `
+
+${t("noIgnores")}`),
+          options,
+          () => this.ignoreList()
+        );
+        return;
+      }
       const change = (run) => {
         if (!this.rt.valid(generation) || this.page !== page) return;
         run();
@@ -1952,19 +1993,20 @@ WO|Wolof|월로프어`;
     values(scope, id) {
       return scope === "channel" ? this.rt.preferences(id) : this.rt.preferences("", id);
     }
-    toggle(scope, id, key3) {
+    toggle(scope, id, key3, displayed) {
       if (!this.rt.ensureOverrides()) return;
-      const enabled = !this.values(scope, id)[key3];
+      const enabled = !(displayed ?? this.values(scope, id)[key3]);
       if (this.rt.set(scope, id, { [key3]: enabled }))
         phoenix.ui.toast(`${this.rt.t(key3)} · ${this.rt.t(enabled ? "on" : "off")}`);
     }
     toggleOption(scope, id, key3, title) {
       const { t } = this.rt;
       const name = title ?? `${t(scope)} ${t(key3 === "incoming" ? "autoIn" : "autoOut")}`;
+      const displayed = this.values(scope, id)[key3];
       return {
-        label: `${name} · ${t(this.values(scope, id)[key3] ? "on" : "off")}`,
+        label: `${name} · ${t(displayed ? "on" : "off")}`,
         icon: key3 === "incoming" ? "res://ic_mana_download" : "res://ic_mana_send",
-        run: () => this.toggle(scope, id, key3)
+        run: () => this.toggle(scope, id, key3, displayed)
       };
     }
     korean(channel) {
@@ -2022,7 +2064,8 @@ WO|Wolof|월로프어`;
 ${t("sendLabel")}: ${pair(prefs.outgoing, prefs.outFrom, prefs.outTo)}` };
     }
     quick(channel) {
-      this.statusPage(channel);
+      if (this.rt.mobile) this.quickSheet(channel);
+      else this.statusPage(channel);
       if (!this.rt.account) void this.rt.ensureAccount();
     }
     shot(channel) {
@@ -2030,10 +2073,11 @@ ${t("sendLabel")}: ${pair(prefs.outgoing, prefs.outFrom, prefs.outTo)}` };
       return {
         label: `${t("oncePanel")} · ${t(once.has(channel) ? "on" : "off")}`,
         icon: "res://ic_mana_send",
-        run: () => {
+        run: (origin) => {
           if (!this.rt.ensureOverrides()) return;
           if (!once.delete(channel)) once.add(channel);
           this.refresh();
+          origin?.refresh();
         }
       };
     }
@@ -2043,11 +2087,126 @@ ${t("sendLabel")}: ${pair(prefs.outgoing, prefs.outFrom, prefs.outTo)}` };
       return `${t("entries")}: ${stats.entries} · ${t("expired")}: ${stats.expired}
 ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
     }
+    mobileTool(panel) {
+      return {
+        label: this.rt.t(panel === "cache" ? "clear" : panel),
+        run: async (origin) => {
+          await this.open(panel, origin);
+          if (origin?.current() && (panel === "connection" || panel === "export")) origin.refresh();
+        }
+      };
+    }
+    settingOption(key3) {
+      const { t, config, controls: controls2 } = this.rt;
+      const spec = controls2[key3];
+      const title = key3 === "incoming" ? t("globalIn") : key3 === "outgoing" ? t("globalOut") : spec.title;
+      const value = config[key3];
+      if (spec.type === "switch") return {
+        label: `${title} · ${t(value ? "on" : "off")}`,
+        run: (origin) => {
+          this.rt.setSetting(key3, !value);
+          if (origin?.current()) origin.refresh();
+        }
+      };
+      return {
+        label: `${title} · ${spec.options.find((item) => item.value === value)?.label}`,
+        run: (origin) => this.choose(spec.options.map((item) => ({
+          label: item.label,
+          run: () => this.rt.setSetting(key3, item.value)
+        })), void 0, origin)
+      };
+    }
+    quickSheet(requestedChannel) {
+      const { t, overridesReady, guilds } = this.rt;
+      const channel = overridesReady && requestedChannel;
+      const summary = this.summary(channel || void 0);
+      const lines = [summary.title, summary.text];
+      const options = [];
+      if (channel) {
+        options.push(
+          this.toggleOption("channel", channel, "incoming", t("channelIn")),
+          this.toggleOption("channel", channel, "outgoing", t("channelOut")),
+          this.shot(channel),
+          { label: t("languages"), icon, run: (origin) => this.languages("channel", channel, origin) },
+          this.korean(channel)
+        );
+        if (!guilds.has(channel) || guilds.get(channel)) options.push({
+          label: t("serverSettings"),
+          run: async (origin) => {
+            if (!guilds.has(channel)) await this.rt.resolveGuild(channel);
+            if (!origin?.current()) return;
+            const guild = guilds.get(channel);
+            if (guild) await this.choose(this.scopeOptions("guild", guild), void 0, origin);
+            else {
+              this.rt.notify("noGuild");
+              origin.refresh();
+            }
+          }
+        });
+        options.push(this.ignore("channel", channel), this.resetOption("channel", channel));
+      } else {
+        lines.push(t(overridesReady ? "channelHint" : this.rt.account ? "storageError" : "noAccount"));
+        if (!overridesReady) options.push({
+          label: t("loadChannelSettings"),
+          run: async (origin) => {
+            if (!this.rt.account) await this.rt.ensureAccount();
+            if (origin?.current() && this.rt.ensureOverrides()) origin.refresh();
+          }
+        });
+        options.push(this.settingOption("incoming"), this.settingOption("outgoing"));
+      }
+      lines.push("", t("cache"), this.cacheSummary());
+      options.push(
+        { label: t("allSettings"), run: () => this.settingsSheet() },
+        this.mobileTool("connection"),
+        this.mobileTool("cache"),
+        this.mobileTool("ignoreList")
+      );
+      this.mobileSheet(
+        t("status"),
+        lines.join("\n"),
+        options,
+        () => this.quickSheet(this.rt.active),
+        channel ? this.rt.channelEpoch : void 0
+      );
+    }
+    settingsSheet() {
+      const { t, config, controls: controls2 } = this.rt;
+      const summary = this.summary();
+      const options = Object.keys(controls2).map((key3) => this.settingOption(key3));
+      options.push(this.mobileTool("connection"));
+      if (config.service.startsWith("deepl")) options.push(this.mobileTool("usage"));
+      options.push(
+        this.mobileTool("ignoreList"),
+        this.mobileTool("cache"),
+        this.mobileTool("export"),
+        { label: t("backToQuick"), run: () => this.quick(this.rt.active) }
+      );
+      const text = [
+        summary.title,
+        summary.text,
+        "",
+        t("limits"),
+        this.settingsDetails(),
+        t("editLimits"),
+        "",
+        t("cache"),
+        this.cacheSummary()
+      ].join("\n");
+      this.mobileSheet(t("allSettings"), text, options, () => this.settingsSheet());
+    }
+    settingsDetails() {
+      const { t, config } = this.rt;
+      return [
+        ...["deepKey", "azureKey"].map((key3) => `${t(key3)}: ${t(config[key3] ? "configured" : "notConfigured")}`),
+        ...["maxChars", "maxLines", "collapseAt", "concurrency", "maxEntries", "ttlDays"].map((key3) => `${t(key3)}: ${config[key3]}`)
+      ].join("\n");
+    }
     switchButton(title, value, change) {
       return { label: `${title} · ${this.rt.t(value ? "on" : "off")}`, primary: value, onPress: () => change(!value) };
     }
     statusPage(requestedChannel) {
-      const { t, config, guilds, generation, mobile, activeEpoch, overridesReady } = this.rt;
+      const { t, config, guilds, generation, activeEpoch, overridesReady } = this.rt;
       const rich = this.richPage;
       const channel = overridesReady ? requestedChannel : void 0;
       const guild = channel && guilds.get(channel);
@@ -2097,7 +2256,7 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
       };
       globalSwitch("incoming", t("globalIn"));
       globalSwitch("outgoing", t("globalOut"));
-      if (!mobile) globalSwitch("preview", t("preview"));
+      globalSwitch("preview", t("preview"));
       if (!rich) sections.push({ type: "buttons", buttons: globals });
       const clear = { label: t("clear"), onPress: () => {
         if (current()) void this.open("cache", origin);
@@ -2149,10 +2308,10 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
       }
     }
     settingsPage() {
-      const { t, config, controls: controls2, mobile } = this.rt;
+      const { t, config, controls: controls2 } = this.rt;
       const rich = this.richPage;
       const current = () => this.page === page;
-      const sections = mobile ? [this.summary()] : [];
+      const sections = [];
       const group = (heading, keys, text = "") => {
         sections.push({ type: "text", title: heading, text });
         for (const key3 of keys) {
@@ -2195,15 +2354,11 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
           if (current()) void this.open(panel, { current, refresh: () => this.settingsPage(), pending: 0 });
         }
       });
-      const details = [
-        ...["deepKey", "azureKey"].map((key3) => `${t(key3)}: ${t(config[key3] ? "configured" : "notConfigured")}`),
-        ...["maxChars", "maxLines", "collapseAt", "concurrency", "maxEntries", "ttlDays"].map((key3) => `${t(key3)}: ${config[key3]}`)
-      ];
       sections.push(
         { type: "buttons", buttons: [tool("connection"), ...config.service.startsWith("deepl") ? [tool("usage")] : []] },
         { type: "buttons", buttons: [tool("ignoreList"), tool("cache"), tool("export")] },
         { type: "code", title: t("cache"), text: this.cacheSummary() },
-        { type: "text", title: t("limits"), text: details.join("\n") },
+        { type: "text", title: t("limits"), text: this.settingsDetails() },
         { type: "text", text: t("editLimits") },
         { type: "buttons", buttons: [{ label: t("backToQuick"), onPress: () => {
           if (current()) void this.open("status");
@@ -2301,18 +2456,25 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
             region: config.region,
             fallback: false
           }, "Hello", "en", "ko", active2).then(() => t("connected"))).promise;
-          if (!this.rt.valid(generation)) return;
+          if (!this.rt.valid(generation) || this.rt.mobile && origin && !origin.current()) return;
           if (panel === "connection") return phoenix.ui.toast(message);
-          const choice = await phoenix.ui.showSheet({
-            title: t("usage"),
-            text: message,
-            monospace: false,
-            options: [t("close"), t("copy")]
-          });
+          let choice;
+          try {
+            choice = await phoenix.ui.showSheet({
+              title: t("usage"),
+              text: message,
+              monospace: false,
+              options: [t("close"), t("copy")]
+            });
+          } catch {
+            if (this.rt.valid(generation)) this.rt.notify("choiceFailed");
+            return;
+          }
           if (choice === 1 && this.rt.valid(generation)) {
             phoenix.ui.copy(message);
             this.rt.notify("copied");
           }
+          if (choice >= 0 && this.rt.mobile && origin?.current()) origin.refresh();
         } catch (error) {
           if (this.rt.valid(generation)) phoenix.ui.toast(this.rt.error(error));
         }
