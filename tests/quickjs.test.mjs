@@ -13,7 +13,7 @@ test("Sunbird sees the required plugin metadata before the first executable line
         if (match) metadata[match[1]] = match[2];
     }
     assert.deepEqual(metadata, {
-        name: "ChatTranslator", description: "Chat translation for Discord Phoenix on macOS and iOS", version: "1.0.0",
+        name: "ChatTranslator", description: "Chat translation for Discord Phoenix on macOS and iOS", version: "1.0.1",
         author: "oneulffu", permissions: "gateway http messages discord"
     });
 });

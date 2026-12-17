@@ -1,6 +1,6 @@
 // @name ChatTranslator
 // @description Chat translation for Discord Phoenix on macOS and iOS
-// @version 1.0.0
+// @version 1.0.1
 // @author oneulffu
 // @permissions gateway http messages discord
 "use strict";
