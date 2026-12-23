@@ -112,16 +112,17 @@ test("a delivered collapsed body survives expired expansion and restore, with fu
     restarted.hooks.unload();
 });
 
-for (const source of ["newer history", "same-revision history", "newer context"]) {
+for (const source of ["newer history", "same-revision history", "newer context", "same-revision context"]) {
     test(`${source} supersedes a replacement before Hide and unload`, async () => {
         const h = await start();
         h.view("10");
         h.hooks.messageCreate(full(h));
         await drain();
         const edit = full(h, "1", "Goodbye");
-        if (source !== "same-revision history") edit.edited_timestamp = "2026-01-02T19:00:00Z";
-        if (source === "newer context") h.hooks.accessory.render({ messageId: "1", message: edit });
-        else {
+        if (source.startsWith("newer")) edit.edited_timestamp = "2026-01-02T19:00:00Z";
+        if (source.endsWith("context")) {
+            assert.equal(h.hooks.accessory.render({ messageId: "1", message: edit }), undefined);
+        } else {
             h.view("10", [edit]);
             h.render("1");
         }
@@ -131,6 +132,34 @@ for (const source of ["newer history", "same-revision history", "newer context"]
         assert.deepEqual(h.updates, [{ ...full(h), content: "안녕" }, { ...edit, content: "잘 가" }, edit]);
     });
 }
+
+test("a live rewrite clears manual translation and recovery without enabling automatic translation", async () => {
+    const h = await start("macos", { incoming: false });
+    h.view("10");
+    h.hooks.messageCreate(full(h));
+    await press(h, "Translate");
+    await drain();
+    const translated = h.updates[0];
+    assert.equal(translated.content, "안녕");
+    assert.equal(h.hooks.accessory.render({ messageId: "1", message: full(h, "1", "Goodbye") }), undefined);
+    await tick(h);
+    assert.equal(h.render("1"), undefined);
+    assert.equal(h.hooks.accessory.render({ messageId: "1", message: translated }), undefined);
+    h.hooks.unload();
+    assert.deepEqual(h.requests.map(url => url.split("&q=")[1]), ["Hello"]);
+    assert.deepEqual(h.updates, [translated]);
+    assert.equal(h.disk.has("ct:replaced"), false);
+});
+
+test("manual lookup translates the current context instead of the remembered same-revision body", async () => {
+    const h = await start("macos", { incoming: false });
+    h.hooks.messageCreate(full(h));
+    const message = full(h, "1", "Goodbye");
+    await h.actions.find(action => action.label === "Translate").onPress({ messageId: "1", message });
+    await drain();
+    h.hooks.unload();
+    assert.deepEqual(h.updates, [{ ...message, content: "잘 가" }, message]);
+});
 
 test("a newer edit identical to the translation is never mistaken for the old replacement", async () => {
     const h = await start();
@@ -432,6 +461,35 @@ for (const mode of ["dual", "disabled", "switch"]) {
     });
 }
 
+test("partial gateway edits retain omitted metadata for replacement and restore", async () => {
+    const h = await start();
+    h.view("10");
+    const original = full(h);
+    h.hooks.messageCreate(original);
+    await drain();
+    const edit = { id: "1", channel_id: "10", content: "Goodbye", edited_timestamp: "2026-01-02T12:00:00Z", attachments: [] };
+    h.hooks.messageUpdate(edit);
+    h.time.advance(350);
+    await drain();
+    await press(h, "Hide translation");
+    h.hooks.unload();
+    assert.deepEqual(h.updates.slice(1), [{ ...original, ...edit, content: "잘 가" }, { ...original, ...edit }]);
+});
+
+test("complete gateway edits omit old optional metadata on replacement and restore", async () => {
+    const h = await start();
+    h.view("10");
+    h.hooks.messageCreate(full(h));
+    await drain();
+    const edit = { ...h.fullMessage("1", "Goodbye"), edited_timestamp: "2026-01-02T12:00:00Z" };
+    h.hooks.messageUpdate(edit);
+    h.time.advance(350);
+    await drain();
+    await press(h, "Hide translation");
+    h.hooks.unload();
+    assert.deepEqual(h.updates.slice(1), [{ ...edit, content: "잘 가" }, edit]);
+});
+
 test("server edits supersede translated bodies and never restore stale content on delete", async () => {
     const h = await start();
     h.view("10");
@@ -681,14 +739,16 @@ test("history arriving during a visible SQL lookup translates the current row on
     const sql = Promise.withResolvers();
     h.api.stores.sql = () => sql.promise;
     assert.equal(h.render("4"), undefined);
-    h.view("10", [h.message("4", "Goodbye")]);
-    sql.resolve([{ v: JSON.stringify(h.message("4", "Hello")) }]);
+    const current = full(h, "4", "Goodbye");
+    h.view("10", [current]);
+    sql.resolve([{ v: JSON.stringify(full(h, "4", "Hello")) }]);
     await drain();
     await tick(h);
     await tick(h);
     assert.deepEqual(h.requests.map(url => url.split("&q=")[1]), ["Goodbye"]);
     assert.ok(h.draws.includes("4"));
     h.hooks.unload();
+    assert.deepEqual(h.updates, [{ ...current, content: "잘 가" }, current]);
 });
 
 test("history returns immediately; missing mobile context loads SQLite and redraws", async () => {

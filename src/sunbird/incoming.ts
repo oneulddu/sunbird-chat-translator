@@ -221,22 +221,23 @@ export function incoming(rt: Runtime, controls: Controls) {
         }
     }
 
-    function remember(message: Message, mode: "history" | "edit" | "live" | "lookup") {
+    function remember(message: Message, mode: "history" | "edit" | "live" | "context" | "sql") {
+        const old = rows.get(message.id);
+        if (old && mode === "edit" && !complete(message)) message = { ...old.raw, ...message };
         const { id, channel_id: channel, guild_id: guild, content } = message;
         if (!id || !channel || typeof content !== "string" || deleted.has(id)) return;
         if (guild) rt.recordGuild(channel, guild);
-        const old = rows.get(id);
         const previous = old?.raw.edited_timestamp ?? null;
         const edited = message.edited_timestamp ?? null;
         const revisionChanged = edited !== previous;
         if (old && revisionChanged && previous && (!edited || Date.parse(edited) < Date.parse(previous))) return old;
         // A desktop restore can land in one signed-in store but expire in another.
-        const recovered = recovery.observe(message, mode !== "lookup", rt.mobile && !old?.replacing);
-        if (old && !revisionChanged && (mode === "lookup" || content === old.raw.content || content === old.replaced || recovered)) {
+        const recovered = recovery.observe(message, mode !== "sql", rt.mobile && !old?.replacing);
+        if (old && !revisionChanged && (mode === "sql" || content === old.raw.content || content === old.replaced || recovered)) {
             if (content === old.replaced) old.replacing = false;
             if (content === old.raw.content && !old.replacing && !recovered) old.replaced = undefined;
             const upgrade = !complete(old.raw) && complete(message);
-            if (content === old.raw.content && (mode !== "lookup" || upgrade)) {
+            if (content === old.raw.content && (mode !== "context" && mode !== "sql" || upgrade)) {
                 old.raw = complete(message) ? message : { ...old.raw, ...message };
                 old.author = old.raw.author ?? old.author;
                 if (old.shown && complete(message) && (old.replaced !== undefined || upgrade)) present(old);
@@ -281,7 +282,7 @@ export function incoming(rt: Runtime, controls: Controls) {
         const id = ctx.messageId;
         const known = rows.get(id);
         if (deleted.has(id)) return Promise.resolve(undefined);
-        if (ctx.message?.id === id) return Promise.resolve(remember(ctx.message, "lookup"));
+        if (ctx.message?.id === id) return Promise.resolve(remember(ctx.message, "context"));
         if (known) return Promise.resolve(known);
         const existing = lookups.get(id);
         if (existing) return existing;
@@ -291,7 +292,7 @@ export function incoming(rt: Runtime, controls: Controls) {
         ).then(data => {
             if (!rt.valid(epoch) || !data.length || lookups.get(id) !== task) return;
             const message = JSON.parse(data[0].v) as Message;
-            if (message.id === id) return remember(message, "lookup");
+            if (message.id === id) return remember(message, "sql");
         }).catch(() => {
             if (rt.valid(epoch)) phoenix.log.warn(t("noMessage"));
             return undefined;
@@ -353,7 +354,7 @@ export function incoming(rt: Runtime, controls: Controls) {
                 });
                 return;
             }
-            if (ctx.message?.id === ctx.messageId) row = remember(ctx.message, "lookup") ?? row;
+            if (ctx.message?.id === ctx.messageId) row = remember(ctx.message, "context") ?? row;
             enqueue(row);
             if (row.reason) return { markup: !rt.mobile, text: (rt.mobile ? "" : "-# ") + row.reason };
             if (!row.result || !row.shown) return;
