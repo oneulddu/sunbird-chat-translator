@@ -358,8 +358,8 @@ export class Runtime {
         const id = identity(provider, this.account, channel, from, to, text);
         const hit = !refresh && this.cache.get(id);
         if (hit) return { promise: Promise.resolve(hit), cancel() {} };
-        return this.queue.request(id.key, interactive ? "interactive" : "background", async active => {
-            const result = await translate(http, provider, masked.body, from, to, active);
+        return this.queue.request(id.key, interactive ? "interactive" : "background", async (active, context) => {
+            const result = await translate(http, provider, masked.body, from, to, active, context);
             result.text = masked.restore(result.text);
             if (active()) {
                 if (service !== result.service) this.notify("fallbackUsed");

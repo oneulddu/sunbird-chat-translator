@@ -1,6 +1,6 @@
 // @name ChatTranslator
 // @description Chat translation for Discord Phoenix on macOS and iOS
-// @version 1.0.2
+// @version 1.0.3
 // @author oneulffu
 // @permissions gateway http messages discord
 "use strict";
@@ -259,67 +259,176 @@ WO|Wolof|월로프어`;
 
   // src/core/text.ts
   var fence = /^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})(.*)$/;
-  var protectedPart = /\\[\\`*_~|[\]()<>#]|`+|\[(?=[^\]]+\]\(https?:\/\/)|<https?:\/\/[^\s>]+>|(?:\]\()?https?:\/\/[^\s<>()`|]+(?:\([^\s<>()`|]*\)[^\s<>()`|]*)*|<a?:[\w~]+:\d+>|<@[!&]?\d+>|<#\d+>|<\/[^:>\r\n]+:\d+>|<t:-?\d+(?::[tTdDfFR])?>|@(?:everyone|here)\b|^\s*(?:>{1,3}|#{1,3}|-#)[ \t]+|\*{2,}|_{2,}|~~|\|\|/gi;
-  function prepare(input) {
-    let prefix = "";
-    while (input.includes(prefix)) prefix += "";
-    const parts = [];
-    let body = "", plain = "", hasFence = false;
-    function preserve(fragment) {
-      body += `${prefix}${parts.length}`;
-      parts.push(fragment);
-      plain += " ";
+  var protectedPart = /\\[\\`*_~|[\]()<>#]|`+|\[|<https?:\/\/[^\s>`|]+>|(?:\]\()?https?:\/\/[^\s<>()`|]+(?:\([^\s<>()`|]*\)[^\s<>()`|]*)*|<a?:[\w~]+:\d+>|<@[!&]?\d+>|<#\d+>|<\/[^:>\r\n]+:\d+>|<t:-?\d+(?::[tTdDfFRsS])?>|<id:(?:customize|browse|guide|linked-roles|home)>|@(?:everyone|here)\b|^\s*(?:>{1,3}|#{1,3}|-#)[ \t]+|\*+|_+|~{2,}|\|\||[\uE000\uE001]+/gi;
+  function scan(input) {
+    const fragments = [];
+    const emphasis = [];
+    let hasFence = false;
+    function add(raw, display) {
+      const item = { raw, display };
+      if (raw) fragments.push(item);
+      return item;
     }
-    function literal(fragment) {
-      body += fragment;
-      plain += fragment;
+    function close(marker2) {
+      const open = emphasis.at(-1);
+      if (!open || open.raw[0] !== marker2[0]) return false;
+      const width = (open.display ?? open.raw).length;
+      if (width === marker2.length) emphasis.pop();
+      else if (width === 3) {
+        open.display = open.raw.slice(marker2.length);
+        return true;
+      } else if (marker2.length === 3 && emphasis.at(-2)?.raw === marker2.slice(width)) {
+        emphasis.pop();
+        emphasis.pop().display = "";
+      } else return false;
+      open.display = "";
+      return true;
     }
     function inline(line) {
       let cursor = 0;
+      let link;
       const matches = [...line.matchAll(protectedPart)];
       for (let i = 0; i < matches.length; i++) {
         const match = matches[i];
         const part = match[0];
+        const start = match.index;
+        add(line.slice(cursor, start));
+        cursor = start + part.length;
         if (part.startsWith("`")) {
-          let close = i + 1;
-          while (close < matches.length && matches[close][0] !== part) close++;
-          if (close === matches.length) continue;
-          i = close;
+          let close2 = i + 1;
+          while (close2 < matches.length && matches[close2][0] !== part) close2++;
+          if (close2 < matches.length) {
+            i = close2;
+            const end = matches[i].index;
+            cursor = end + part.length;
+            add(line.slice(start, cursor), line.slice(start + part.length, end));
+            continue;
+          }
         }
-        literal(line.slice(cursor, match.index));
-        cursor = matches[i].index + matches[i][0].length;
-        if (part.startsWith("](") && line[cursor] === ")") cursor++;
-        preserve(line.slice(match.index, cursor));
+        if (/^(?:`{3,}|~{3,})$/.test(part) && line.slice(0, start).endsWith("||")) {
+          return { marker: part, start };
+        }
+        if (part === "[") link = add(part);
+        else if (part.startsWith("](")) {
+          const closed = line[cursor] === ")";
+          if (closed) cursor++;
+          const raw = line.slice(start, cursor);
+          if (link && closed) {
+            link.display = "";
+            add(raw, "");
+          } else add(raw, raw);
+          link = void 0;
+        } else if (/^(?:\*{1,3}|_{1,3}|~~)$/.test(part)) {
+          const before = line[start - 1] ?? "", after = line[cursor] ?? "";
+          const underscore = part.startsWith("_");
+          if (/\S/.test(before) && !(underscore && /[a-z0-9]/i.test(after)) && close(part)) add(part, "");
+          else {
+            const item = add(part, part.length === 1 ? void 0 : part);
+            if (/\S/.test(after) && !(underscore && /[a-z0-9]/i.test(before))) emphasis.push(item);
+          }
+        } else if (/^https?:/i.test(part)) {
+          const trimmed = part.replace(/[.,:;!?]+$/, "");
+          let url = trimmed;
+          const suffixes = [];
+          while (emphasis.length) {
+            const open = emphasis.at(-1);
+            const marker2 = open.display ?? open.raw;
+            if (!url.endsWith(marker2)) break;
+            close(marker2);
+            suffixes.push(marker2);
+            url = url.slice(0, -marker2.length);
+          }
+          if (!suffixes.length) add(part, part);
+          else {
+            add(url, url);
+            for (const marker2 of suffixes.reverse()) add(marker2, "");
+            add(part.slice(trimmed.length));
+          }
+        } else if (part.startsWith("\\")) add(part, part.slice(1));
+        else if (/^\s*(?:>|#|-#)/.test(part)) add(part, "");
+        else {
+          add(part, part.replace(/^<a?:([\w~]+):\d+>$/, ":$1:").replace(/^<(\/[^:>]+):\d+>$/, "$1").replace(/^<(@[!&]?|#)(\d+)>$/, "$1$2"));
+        }
       }
-      literal(line.slice(cursor));
+      add(line.slice(cursor));
     }
     const lines = input.split(/(\r\n|\n|\r)/);
     for (let i = 0; i < lines.length; i += 2) {
-      const open = fence.exec(lines[i]);
-      if (!open) inline(lines[i]);
-      else if (open[2].includes(open[1])) {
-        const end = lines[i].length - open[2].length + open[2].indexOf(open[1]) + open[1].length;
-        preserve(lines[i].slice(0, end));
-        inline(lines[i].slice(end));
-      } else {
+      while (lines[i]) {
+        const open = fence.exec(lines[i]);
+        if (open && open[2].includes(open[1])) {
+          const end = lines[i].length - open[2].length + open[2].indexOf(open[1]) + open[1].length;
+          add(lines[i].slice(0, end), open[2].slice(0, open[2].indexOf(open[1])));
+          lines[i] = lines[i].slice(end);
+          continue;
+        }
+        const block2 = open ? { marker: open[1], start: 0 } : inline(lines[i]);
+        if (!block2) break;
         hasFence = true;
         const start = i;
+        let tail = "";
         for (i += 2; i < lines.length; i += 2) {
-          const close = fence.exec(lines[i]);
-          if (close && close[1].startsWith(open[1]) && !close[2].trim()) break;
+          const close2 = fence.exec(lines[i]);
+          if (close2 && close2[1].startsWith(block2.marker)) {
+            tail = close2[2];
+            break;
+          }
         }
-        preserve(lines.slice(start, i + 1).join(""));
+        const raw = lines.slice(start, i + 1).join("");
+        add(raw.slice(block2.start, raw.length - tail.length), lines.slice(start + 2, i - 1).join(""));
+        if (!tail) break;
+        lines[i] = tail;
       }
-      if (lines[i + 1]) literal(lines[i + 1]);
+      if (lines[i + 1]) add(lines[i + 1]);
+    }
+    return { fragments, hasFence };
+  }
+  function mobileText(text) {
+    let visible = "", hidden = false;
+    for (const { raw, display } of scan(text).fragments) {
+      if (raw === "||") {
+        if (!hidden) visible += "▰▰▰";
+        hidden = !hidden;
+      } else if (!hidden) visible += display ?? raw;
+    }
+    return visible.replace(/\r\n?/g, "\n").trimEnd();
+  }
+  function prepare(input) {
+    let prefix = "";
+    while (input.includes(prefix)) prefix += "";
+    const { fragments, hasFence } = scan(input);
+    const parts = [];
+    let body = "", plain = "", hidden = false, hasSpoiler = false;
+    for (const { raw, display } of fragments) {
+      if (display === void 0) {
+        body += raw;
+        plain += raw;
+      } else {
+        body += `${prefix}${parts.length}`;
+        plain += " ";
+        parts.push({ raw, hidden });
+        if (raw === "||") {
+          hasSpoiler = true;
+          hidden = !hidden;
+        }
+      }
     }
     function restore(output) {
-      let next = 0;
-      const restored = output.replace(new RegExp(`${prefix}(\\d*)?`, "g"), (token, index) => {
-        if (next >= parts.length || token !== `${prefix}${next}` || String(next) !== index)
-          throw new Error("integrity");
-        return parts[next++];
+      if (hasSpoiler && /\|\||`|~~~/.test(output)) throw new Error("integrity");
+      const seen = /* @__PURE__ */ new Set();
+      let masked = false;
+      const restored = output.replace(new RegExp(`${prefix}\\s*(\\d+)\\s*|[]`, "g"), (_, digits, offset) => {
+        const index = Number(digits);
+        const part = parts[index];
+        if (!part || String(index) !== digits || seen.has(index)) throw new Error("integrity");
+        seen.add(index);
+        if (part.raw === "||") {
+          if (output[offset - 1] === "\\") throw new Error("integrity");
+          masked = !masked;
+        } else if (masked !== part.hidden) throw new Error("integrity");
+        return part.raw;
       });
-      if (next !== parts.length) throw new Error("integrity");
+      if (seen.size !== parts.length) throw new Error("integrity");
       return restored;
     }
     return { body, plain, hasFence, restore, meaningful: /\p{L}/u.test(plain) };
@@ -417,7 +526,9 @@ WO|Wolof|월로프어`;
     if (!regional && !custom && `https://${host}` !== azureDefault) throw new Error("endpoint");
     return `https://${host}${host.endsWith(".cognitiveservices.azure.com") ? "/translator/text/v3.0" : ""}/translate`;
   }
-  async function request(http2, operation, url, init) {
+  var MIN_HTTP_MS = 1e3;
+  var defaultRetryMs = 1e3;
+  async function request(http2, operation, url, init, retry) {
     let response;
     try {
       response = await http2(url, init);
@@ -433,8 +544,19 @@ WO|Wolof|월로프어`;
           throw new Error(operation === "Bing" ? "bingSession" : "auth");
         case 456:
           throw new Error("quota");
-        case 429:
-          throw new Error("rate");
+        case 429: {
+          if (!retry || retry.used || !retry.active()) throw new Error("rate");
+          const { context, active } = retry;
+          const budget = context.deadline - Date.now() - MIN_HTTP_MS;
+          if (budget <= 0) throw new Error("rate");
+          const seconds = String(Object.entries(response.headers ?? {}).find(([key3]) => key3.toLowerCase() === "retry-after")?.[1]).trim();
+          const delay = /^\d+(?:\.\d+)?$/.test(seconds) ? Number(seconds) * 1e3 : defaultRetryMs;
+          retry.used = true;
+          await context.delay(Math.min(delay, budget));
+          if (!active()) throw new Error("cancelled");
+          if (context.deadline - Date.now() < MIN_HTTP_MS) throw new Error("rate");
+          return request(http2, operation, url, init);
+        }
         case 400:
           throw new Error("invalid");
         default:
@@ -443,8 +565,8 @@ WO|Wolof|월로프어`;
     }
     return response;
   }
-  async function json(http2, operation, url, init) {
-    const response = await request(http2, operation, url, init);
+  async function json(http2, operation, url, init, retry) {
+    const response = await request(http2, operation, url, init, retry);
     try {
       return response.json();
     } catch {
@@ -472,7 +594,7 @@ WO|Wolof|월로프어`;
       throw new Error("invalid");
     }
   }
-  function bingConfig(response, bootstrapId) {
+  function bingConfig(response) {
     let html;
     try {
       html = response.text?.();
@@ -493,7 +615,6 @@ WO|Wolof|월로프어`;
     const [key3, token, lifetime = bingDefaultLifetimeMs] = tuple;
     if (tuple.length < 2 || tuple.length > 3 || !Number.isSafeInteger(key3) || typeof token !== "string" || !token || token.length > bingTokenUnits || !Number.isFinite(lifetime) || lifetime < 0) throw new Error("response");
     return {
-      bootstrapId,
       ig: encode(ig),
       iid: encode(iid),
       key: key3,
@@ -502,10 +623,38 @@ WO|Wolof|월로프어`;
     };
   }
   var bingSessions = /* @__PURE__ */ new WeakMap();
-  async function bing(http2, text, source, target, active) {
+  async function bootstrap(http2, session, active, context) {
+    while (!session.config || Date.now() >= session.config.expires) {
+      if (!active()) throw new Error("cancelled");
+      const pending = session.pending;
+      if (pending?.active()) {
+        await (context ? context.wait(pending.ready) : pending.ready);
+        continue;
+      }
+      const page = request(http2, "Bing", bingPage, {
+        method: "GET",
+        headers: { Accept: "text/html", "User-Agent": bingAgent }
+      });
+      let release;
+      const ready = new Promise((resolve2) => {
+        release = resolve2;
+      });
+      session.pending = { active, ready };
+      try {
+        const response = await (context ? context.wait(page) : page);
+        if (!active()) throw new Error("cancelled");
+        session.config = bingConfig(response);
+      } finally {
+        if (session.pending?.ready === ready) delete session.pending;
+        release();
+      }
+    }
+    return session.config;
+  }
+  async function bing(http2, text, source, target, active, retry) {
     let session = bingSessions.get(http2);
     if (!session) {
-      session = { sequence: 0, bootstrapId: 0 };
+      session = { sequence: 0 };
       bingSessions.set(http2, session);
     }
     const from = source === "auto" ? "auto-detect" : source;
@@ -518,17 +667,8 @@ WO|Wolof|월로프어`;
       }
       for (let retried = false; ; retried = true) {
         if (!active()) throw new Error("cancelled");
-        if (!session.config || Date.now() >= session.config.expires) {
-          const bootstrapId = ++session.bootstrapId;
-          const response = await request(http2, "Bing", bingPage, {
-            method: "GET",
-            headers: { Accept: "text/html", "User-Agent": bingAgent }
-          });
-          if (!active()) throw new Error("cancelled");
-          if (!session.config || session.config.bootstrapId < bootstrapId || Date.now() >= session.config.expires)
-            session.config = bingConfig(response, bootstrapId);
-        }
-        const config = session.config;
+        const config = await bootstrap(http2, session, active, retry?.context);
+        if (!active()) throw new Error("cancelled");
         const body = `fromLang=${encode(from)}&text=${encode(content)}&token=${config.token}&key=${config.key}&to=${encode(target)}&tryFetchingGenderDebiasedTranslations=false`;
         if (body.length > bingBodyBytes) throw new Error("tooLong");
         const url = `${bingOrigin}/ttranslatev3?isVertical=1&&IG=${config.ig}&IID=${config.iid}&SFX=${++session.sequence}&ref=TThis&edgepdftranslator=1`;
@@ -542,12 +682,12 @@ WO|Wolof|월로프어`;
             Referer: bingPage,
             "User-Agent": bingAgent
           }
-        });
+        }, retry);
+        if (!active()) throw new Error("cancelled");
         if (!Array.isArray(root)) {
           if (!root || typeof root !== "object" || !Object.hasOwn(root, "statusCode"))
             throw new Error("response");
           if (session.config === config) delete session.config;
-          if (!active()) throw new Error("cancelled");
           if (retried) throw new Error("bingSession");
           continue;
         }
@@ -592,19 +732,20 @@ WO|Wolof|월로프어`;
     }
     return result;
   }
-  async function translate(http2, provider, text, from, to, active = () => true) {
+  async function translate(http2, provider, text, from, to, active = () => true, context) {
     const { service } = provider;
+    const retry = context && { context, active, used: false };
     const source = normalize(from, service, true);
     const target = normalize(to, service);
     let translated, detected, confidence;
     if (service === "google") {
-      const data = await json(http2, "Google", `https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dj=1&sl=${source}&tl=${target}&q=${encodeURIComponent(text)}`);
+      const data = await json(http2, "Google", `https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dj=1&sl=${source}&tl=${target}&q=${encodeURIComponent(text)}`, void 0, retry);
       if (!Array.isArray(data?.sentences)) throw new Error("response");
       translated = data.sentences.map((s) => typeof s?.trans === "string" ? s.trans : "").join("");
       detected = data.src ?? data.ld_result?.srclangs?.[0];
       confidence = data.confidence ?? data.ld_result?.srclangs_confidences?.[0];
     } else if (service === "bing") {
-      ({ translated, detected } = await bing(http2, text, source, target, active));
+      ({ translated, detected } = await bing(http2, text, source, target, active, retry));
     } else if (service === "azure") {
       const url = `${azureEndpoint(provider.endpoint)}?api-version=3.0&to=${target}${source === "auto" ? "" : `&from=${source}`}`;
       const headers = { "Content-Type": "application/json", "Ocp-Apim-Subscription-Key": key(provider.azureKey) };
@@ -628,7 +769,7 @@ WO|Wolof|월로프어`;
         detected = data?.translations?.[0]?.detected_source_language;
       } catch (error) {
         if (provider.fallback && error instanceof Error && error.message === "quota" && active())
-          return translate(http2, { ...provider, service: "google" }, text, from, to, active);
+          return translate(http2, { ...provider, service: "google" }, text, from, to, active, context);
         throw error;
       }
     }
@@ -659,6 +800,10 @@ WO|Wolof|월로프어`;
     const tuple = JSON.stringify([account, service, credentials, normalize(from, service, true), target, channel, cyrb64(text)]);
     return { key: cyrb64(tuple), channel, language: googleCode(target) };
   }
+  function validEntry(entry) {
+    const result = entry?.result;
+    return typeof entry?.key === "string" && /^[0-9a-f]{16}$/.test(entry.key) && typeof entry.channel === "string" && typeof entry.language === "string" && !!entry.language && Number.isFinite(entry.created) && entry.created >= 0 && typeof result?.text === "string" && !!result.text.trim() && typeof result.detected === "string" && typeof result.service === "string" && Object.hasOwn(services, result.service) && (result.confidence === void 0 || Number.isFinite(result.confidence));
+  }
   var namespace = "ct:cache:";
   var dayMs = 864e5;
   var hitPersistMs = 6e4;
@@ -688,6 +833,9 @@ WO|Wolof|월로프어`;
     }
     configure(account, max = 1500, days = 30) {
       const key3 = account ? namespace + account : "";
+      this.max = Math.min(5e3, Math.max(0, Math.floor(max)));
+      this.ttl = Math.max(0, days) * dayMs;
+      let cleanup = false;
       if (this.key !== key3) {
         this.flush();
         this.dirty = false;
@@ -696,26 +844,43 @@ WO|Wolof|월로프어`;
         this.hits = this.misses = 0;
         this.entries.clear();
         if (key3) {
+          let stored;
           try {
-            for (const entry of this.store.get(key3) ?? []) this.entries.set(entry.key, entry);
+            stored = this.store.get(key3);
           } catch (error) {
+            this.key = "";
             if (!this.onStorageError) throw error;
             this.onStorageError();
+            return;
+          }
+          if (Array.isArray(stored)) {
+            for (const entry of stored) {
+              if (!validEntry(entry) || this.expired(entry)) {
+                cleanup = true;
+                continue;
+              }
+              if (this.entries.delete(entry.key)) cleanup = true;
+              this.entries.set(entry.key, entry);
+            }
+          } else if (stored !== void 0) {
+            this.onStorageError?.();
+            cleanup = true;
           }
         }
+      } else {
+        for (const entry of this.entries.values()) if (this.expired(entry)) {
+          this.entries.delete(entry.key);
+          cleanup = true;
+        }
       }
-      this.max = Math.min(5e3, Math.max(0, Math.floor(max)));
-      this.ttl = Math.max(0, days) * dayMs;
-      if (this.trim()) this.changed();
+      while (this.entries.size > this.max) {
+        this.entries.delete(this.entries.keys().next().value);
+        cleanup = true;
+      }
+      if (cleanup) this.changed();
     }
     expired(entry) {
       return this.now() - entry.created >= this.ttl;
-    }
-    trim() {
-      const before = this.entries.size;
-      for (const entry of this.entries.values()) if (this.expired(entry)) this.entries.delete(entry.key);
-      while (this.entries.size > this.max) this.entries.delete(this.entries.keys().next().value);
-      return before !== this.entries.size;
     }
     get(id) {
       const entry = this.entries.get(id.key);
@@ -824,6 +989,9 @@ WO|Wolof|월로프어`;
     simpleMode: ["Hide language labels", "언어 표시 숨기기"],
     collapseAt: ["Collapse after characters (0: off)", "접을 글자 수 (0: 해제)"],
     status: ["Quick settings and status", "빠른 설정 및 상태"],
+    channelSettings: ["This channel", "이 채널"],
+    globalSettings: ["Global settings", "전역 설정"],
+    tools: ["Tools", "도구"],
     allSettings: ["All settings", "전체 설정"],
     backToQuick: ["Back to quick settings", "빠른 설정으로 돌아가기"],
     appearance: ["Translation display", "번역 표시"],
@@ -876,6 +1044,7 @@ WO|Wolof|월로프어`;
     concurrency: ["Concurrent requests", "동시 요청 수"],
     maxEntries: ["Cache entries (0–5000)", "캐시 항목 수 (0~5000)"],
     ttlDays: ["Cache lifetime in days (0: off)", "캐시 보관 일수 (0: 사용 안 함)"],
+    cacheStats: ["Cache status", "캐시 상태"],
     cache: ["Manage cache", "캐시 관리"],
     entries: ["Entries", "항목"],
     hits: ["Hits", "적중"],
@@ -946,6 +1115,7 @@ WO|Wolof|월로프어`;
     noGuild: ["Could not verify channel settings.", "채널 설정을 확인할 수 없습니다."],
     noMessage: ["Message unavailable", "메시지를 찾지 못했습니다"],
     nothing: ["No translatable text", "번역할 문자가 없습니다"],
+    original: ["Original", "원문"],
     previewTitle: ["Review translation", "번역 미리보기"],
     translatedSend: ["Send translated", "번역문 전송"],
     originalSend: ["Send original", "원문 전송"],
@@ -1045,7 +1215,7 @@ WO|Wolof|월로프어`;
     scheduler;
     jobs = /* @__PURE__ */ new Map();
     waiting = { interactive: /* @__PURE__ */ new Set(), background: /* @__PURE__ */ new Set() };
-    running = 0;
+    running = /* @__PURE__ */ new Set();
     disposed = false;
     options;
     constructor(scheduler, options = {
@@ -1101,18 +1271,20 @@ WO|Wolof|월로프어`;
       this.waiting.interactive.delete(job);
       this.waiting.background.delete(job);
       job.subscribers.clear();
+      job.interrupt?.();
+      if (this.running.delete(job)) this.pump();
     }
     fail(job, reason) {
       for (const sub of job.subscribers) sub.reject(new Error(reason));
       this.remove(job);
     }
     pump() {
-      while (this.running < this.options.concurrency) {
+      while (this.running.size < this.options.concurrency) {
         const lane = this.waiting.interactive.size ? this.waiting.interactive : this.waiting.background;
         const job = lane.values().next().value;
         if (!job) break;
         lane.delete(job);
-        this.running++;
+        this.running.add(job);
         job.stopTimer();
         job.stopTimer = this.scheduler.after(this.options.requestMs, () => this.fail(job, "timeout"));
         void this.run(job);
@@ -1120,18 +1292,40 @@ WO|Wolof|월로프어`;
     }
     async run(job) {
       const active = () => this.jobs.get(job.key) === job;
+      function wait(promise, stop) {
+        return new Promise((resolve2, reject) => {
+          job.interrupt = () => {
+            stop?.();
+            reject(new Error("cancelled"));
+          };
+          promise.then(resolve2, reject);
+          if (!active()) job.interrupt();
+        }).finally(() => {
+          job.interrupt = void 0;
+        });
+      }
       try {
-        const value = await job.work(active);
+        const value = await job.work(active, {
+          deadline: Date.now() + this.options.requestMs,
+          wait,
+          delay: (ms) => {
+            let stop;
+            const timer = new Promise((resolve2) => {
+              stop = this.scheduler.after(ms, resolve2);
+            });
+            return wait(timer, stop);
+          }
+        });
         for (const sub of job.subscribers) sub.resolve(value);
       } catch (error) {
         for (const sub of job.subscribers) sub.reject(error instanceof Error ? error : new Error("network"));
       } finally {
         if (active()) this.remove(job);
-        this.running--;
-        this.pump();
       }
     }
     invalidate() {
+      this.waiting.interactive.clear();
+      this.waiting.background.clear();
       for (const job of this.jobs.values()) this.fail(job, "cancelled");
     }
     dispose() {
@@ -1758,8 +1952,8 @@ WO|Wolof|월로프어`;
       const hit = !refresh && this.cache.get(id);
       if (hit) return { promise: Promise.resolve(hit), cancel() {
       } };
-      return this.queue.request(id.key, interactive ? "interactive" : "background", async (active) => {
-        const result = await translate(http, provider, masked.body, from, to, active);
+      return this.queue.request(id.key, interactive ? "interactive" : "background", async (active, context) => {
+        const result = await translate(http, provider, masked.body, from, to, active, context);
         result.text = masked.restore(result.text);
         if (active()) {
           if (service !== result.service) this.notify("fallbackUsed");
@@ -1772,12 +1966,42 @@ WO|Wolof|월로프어`;
 
   // src/sunbird/controls.ts
   var icon = "res://ic_mana_language";
+  var icons = {
+    receive: "res://ic_mana_download",
+    send: "res://ic_mana_send",
+    view: "res://ic_mana_eye",
+    settings: "res://ic_mana_settings",
+    refresh: "res://ic_mana_refresh",
+    block: "res://ic_mana_block",
+    copy: "message.actions.copy",
+    remove: "message.actions.delete"
+  };
+  var toolIcons = {
+    connection: icons.refresh,
+    usage: icons.view,
+    ignoreList: icons.block,
+    cache: icons.remove,
+    export: icons.copy
+  };
+  var settingGroups = [
+    { title: "general", icon: icons.settings, hint: "privacy", keys: ["locale", "service", "fallback", "confidence", "showAdvanced"] },
+    { title: "receive", icon: icons.receive, hint: "incomingHint", keys: ["incoming", "inFrom", "inTo"] },
+    { title: "sendLabel", icon: icons.send, hint: "outgoingHint", keys: ["outgoing", "outFrom", "outTo", "preview", "mobileMode", "shortcuts"] },
+    { title: "appearance", icon: icons.view, hint: "displayHint", keys: ["replaceMessageContent", "showOriginal", "display", "simpleMode"] },
+    { title: "filters", icon: icons.settings, keys: ["skipCode", "skipBots", "skipOwn", "skipSame", "skipTranslated", "showFailureReasons"] }
+  ];
+  var mark = (label2, active) => active ? `✓ ${label2}` : label2;
+  var block = (title, text) => `── ${title} ──
+${text}`;
   var svg = '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M2 5h13M8 2v3m4 0c-1 6-5 10-10 12m3-9c1 3 4 6 7 7m0 7 5-13 5 13m-8-5h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
-  var enabledTint = 4280526170;
-  var oneShotTint = 4293964338;
+  function iconTint(incoming2, outgoing2, once) {
+    if (once) return 4293964338;
+    if (incoming2) return outgoing2 ? 4289222135 : 4280526169;
+    return outgoing2 ? 4281908728 : null;
+  }
   var scopes = ["guild", "channel", "user"];
   var validId = /^[1-9]\d{0,19}$/;
-  async function displayName(scope, id) {
+  async function storedName(scope, id) {
     const table = { guild: "guilds", channel: "channels", user: "users" }[scope];
     const padded = id.padStart(20, "0");
     try {
@@ -1787,13 +2011,17 @@ WO|Wolof|월로프어`;
         padded,
         "%:" + padded
       );
-      if (!row) return id;
+      if (!row) return;
       const data = JSON.parse(row.v);
       const name = scope === "user" ? data.global_name || data.username : data.name;
-      return typeof name === "string" && name.trim() ? `${name} · ${id}` : id;
+      return typeof name === "string" && name.trim() ? name : void 0;
     } catch {
-      return id;
+      return;
     }
+  }
+  async function displayName(scope, id) {
+    const name = await storedName(scope, id);
+    return name ? `${name} · ${id}` : id;
   }
   var Controls = class {
     rt;
@@ -1807,6 +2035,8 @@ WO|Wolof|월로프어`;
     page;
     awaitingAccount = false;
     shortcuts = [];
+    names = /* @__PURE__ */ new Map();
+    namesAccount = "";
     constructor(rt) {
       this.rt = rt;
       this.header = phoenix.ui.addHeaderButton({
@@ -1826,6 +2056,10 @@ WO|Wolof|월로프어`;
       rt.handles.push(this.header, this.composer);
       rt.handles.push(() => this.removeShortcuts());
       rt.onReset(() => {
+        if (rt.disposed || this.namesAccount !== rt.account) {
+          this.names = /* @__PURE__ */ new Map();
+          this.namesAccount = rt.account;
+        }
         const pending = this.awaitingAccount;
         this.awaitingAccount = false;
         if (pending && rt.account && !rt.disposed) return;
@@ -1869,11 +2103,36 @@ WO|Wolof|월로프어`;
         }
       }
       const { incoming: incoming2, outgoing: outgoing2 } = this.rt.preferences(active);
-      this.updateButton(this.header, { label: `${t("incoming")} · ${t(incoming2 ? "on" : "off")}`, tint: incoming2 ? enabledTint : null });
+      const tint = iconTint(incoming2, outgoing2, once.has(active));
+      this.updateButton(this.header, { label: `${t("incoming")} · ${t(incoming2 ? "on" : "off")}`, tint });
       this.updateButton(this.composer, {
         label: `${t("menu")}${once.has(active) ? " · 1×" : ""}`,
-        tint: once.has(active) ? oneShotTint : outgoing2 ? enabledTint : null
+        tint
       });
+    }
+    loadNames(channel) {
+      const { names: names2 } = this;
+      const load = async (scope, id) => {
+        const key3 = `${scope}:${id}`;
+        if (names2.has(key3)) return;
+        names2.set(key3, void 0);
+        await Promise.resolve();
+        if (this.names !== names2) return;
+        const name = await storedName(scope, id);
+        if (this.names !== names2) return;
+        if (name) names2.set(key3, scope === "channel" ? `#${name}` : name);
+        else names2.delete(key3);
+      };
+      void load("channel", channel);
+      const guild = this.rt.guilds.get(channel);
+      if (guild) void load("guild", guild);
+    }
+    place(channel) {
+      const { t, guilds } = this.rt;
+      const guild = guilds.get(channel);
+      const name = (scope, id) => `${t(scope)}: ${this.names.get(`${scope}:${id}`) ?? (id || "—")}`;
+      return name("channel", channel) + (guild ? `
+${name("guild", guild)}` : "");
     }
     updateButton(button, patch) {
       const previous = this.buttonState.get(button);
@@ -1915,7 +2174,7 @@ WO|Wolof|월로프어`;
       const ignored2 = !!overrides[`${scope}:${id}`]?.ignored;
       return {
         label: ignored2 ? `${t("unignore")} · ${t(scope)}` : t(scope === "channel" ? "ignoreChannel" : scope === "guild" ? "ignoreGuild" : "ignoreUser"),
-        icon: "res://ic_mana_block",
+        icon: icons.block,
         danger: !ignored2,
         run: () => this.rt.set(scope, id, { ignored: ignored2 ? void 0 : true })
       };
@@ -1937,9 +2196,10 @@ WO|Wolof|월로프어`;
         if (this.sheet) return;
         const options = entries.map(({ scope, id }, i) => ({
           label: `${t("unignore")} · ${t(scope)} · ${names2[i]}`,
+          icon: icons.block,
           run: () => this.editIgnore(scope, id, false)
         }));
-        if (entries.length) options.push({ label: t("clearIgnores"), danger: true, run: () => this.rt.clearIgnores() });
+        if (entries.length) options.push({ label: t("clearIgnores"), icon: icons.remove, danger: true, run: () => this.rt.clearIgnores() });
         this.mobileSheet(
           t("ignoreList"),
           t("ignoreHelp") + (entries.length ? "" : `
@@ -2005,7 +2265,7 @@ ${t("noIgnores")}`),
       const displayed = this.values(scope, id)[key3];
       return {
         label: `${name} · ${t(displayed ? "on" : "off")}`,
-        icon: key3 === "incoming" ? "res://ic_mana_download" : "res://ic_mana_send",
+        icon: key3 === "incoming" ? icons.receive : icons.send,
         run: () => this.toggle(scope, id, key3, displayed)
       };
     }
@@ -2020,9 +2280,13 @@ ${t("noIgnores")}`),
         icon,
         run: () => {
           const options2 = languageOptions(locale, config.service, key3.endsWith("From"));
+          const active = languageOptionCode(values[key3], config.service);
           void this.choose([
             { label: t("reset"), run: () => this.rt.set(scope, id, { [key3]: void 0 }) },
-            ...options2.map(({ value, label: label2 }) => ({ label: label2, run: () => this.rt.set(scope, id, { [key3]: value }) }))
+            ...options2.map(({ value, label: label2 }) => ({
+              label: mark(label2, value === active),
+              run: () => this.rt.set(scope, id, { [key3]: value })
+            }))
           ], void 0, origin);
         }
       }));
@@ -2032,7 +2296,7 @@ ${t("noIgnores")}`),
     resetOption(scope, id) {
       return {
         label: this.rt.t(scope === "channel" ? "resetChannel" : "resetGuild"),
-        icon: "res://ic_mana_refresh",
+        icon: icons.refresh,
         danger: true,
         run: () => this.rt.set(scope, id, {
           incoming: void 0,
@@ -2059,7 +2323,7 @@ ${t("noIgnores")}`),
       const { t, locale, config } = this.rt;
       const prefs = channel === void 0 ? config : this.rt.preferences(channel);
       const pair = (enabled, from, to) => `${t(enabled ? "on" : "off")} · ${languageName(from, locale)} → ${languageName(to, locale)}`;
-      return { type: "text", title: services[config.service], text: (channel === void 0 ? "" : `${t("channel")}: ${channel || "—"}
+      return { type: "text", title: services[config.service], text: (channel === void 0 ? "" : `${this.place(channel)}
 `) + `${t("receive")}: ${pair(prefs.incoming, prefs.inFrom, prefs.inTo)}
 ${t("sendLabel")}: ${pair(prefs.outgoing, prefs.outFrom, prefs.outTo)}` };
     }
@@ -2072,7 +2336,7 @@ ${t("sendLabel")}: ${pair(prefs.outgoing, prefs.outFrom, prefs.outTo)}` };
       const { t, once } = this.rt;
       return {
         label: `${t("oncePanel")} · ${t(once.has(channel) ? "on" : "off")}`,
-        icon: "res://ic_mana_send",
+        icon: icons.send,
         run: (origin) => {
           if (!this.rt.ensureOverrides()) return;
           if (!once.delete(channel)) once.add(channel);
@@ -2090,19 +2354,21 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
     mobileTool(panel) {
       return {
         label: this.rt.t(panel === "cache" ? "clear" : panel),
+        icon: toolIcons[panel],
         run: async (origin) => {
           await this.open(panel, origin);
           if (origin?.current() && (panel === "connection" || panel === "export")) origin.refresh();
         }
       };
     }
-    settingOption(key3) {
+    settingOption(key3, icon2) {
       const { t, config, controls: controls2 } = this.rt;
       const spec = controls2[key3];
       const title = key3 === "incoming" ? t("globalIn") : key3 === "outgoing" ? t("globalOut") : spec.title;
       const value = config[key3];
       if (spec.type === "switch") return {
         label: `${title} · ${t(value ? "on" : "off")}`,
+        icon: icon2,
         run: (origin) => {
           this.rt.setSetting(key3, !value);
           if (origin?.current()) origin.refresh();
@@ -2110,8 +2376,9 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
       };
       return {
         label: `${title} · ${spec.options.find((item) => item.value === value)?.label}`,
+        icon: icon2,
         run: (origin) => this.choose(spec.options.map((item) => ({
-          label: item.label,
+          label: mark(item.label, item.value === value),
           run: () => this.rt.setSetting(key3, item.value)
         })), void 0, origin)
       };
@@ -2120,7 +2387,7 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
       const { t, overridesReady, guilds } = this.rt;
       const channel = overridesReady && requestedChannel;
       const summary = this.summary(channel || void 0);
-      const lines = [summary.title, summary.text];
+      const blocks = [block(summary.title, summary.text)];
       const options = [];
       if (channel) {
         options.push(
@@ -2132,6 +2399,7 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
         );
         if (!guilds.has(channel) || guilds.get(channel)) options.push({
           label: t("serverSettings"),
+          icon: icons.settings,
           run: async (origin) => {
             if (!guilds.has(channel)) await this.rt.resolveGuild(channel);
             if (!origin?.current()) return;
@@ -2145,60 +2413,62 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
         });
         options.push(this.ignore("channel", channel), this.resetOption("channel", channel));
       } else {
-        lines.push(t(overridesReady ? "channelHint" : this.rt.account ? "storageError" : "noAccount"));
+        blocks.push(block(t("general"), t(overridesReady ? "channelHint" : this.rt.account ? "storageError" : "noAccount")));
         if (!overridesReady) options.push({
           label: t("loadChannelSettings"),
+          icon: icons.refresh,
           run: async (origin) => {
             if (!this.rt.account) await this.rt.ensureAccount();
             if (origin?.current() && this.rt.ensureOverrides()) origin.refresh();
           }
         });
-        options.push(this.settingOption("incoming"), this.settingOption("outgoing"));
+        options.push(this.settingOption("incoming", icons.receive), this.settingOption("outgoing", icons.send));
       }
-      lines.push("", t("cache"), this.cacheSummary());
+      blocks.push(block(t("cacheStats"), this.cacheSummary()));
       options.push(
-        { label: t("allSettings"), run: () => this.settingsSheet() },
+        { label: t("allSettings"), icon: icons.settings, run: () => this.settingsSheet() },
         this.mobileTool("connection"),
         this.mobileTool("cache"),
         this.mobileTool("ignoreList")
       );
       this.mobileSheet(
         t("status"),
-        lines.join("\n"),
+        blocks.join("\n\n"),
         options,
         () => this.quickSheet(this.rt.active),
         channel ? this.rt.channelEpoch : void 0
       );
+      if (channel) this.loadNames(channel);
     }
     settingsSheet() {
       const { t, config, controls: controls2 } = this.rt;
       const summary = this.summary();
-      const options = Object.keys(controls2).map((key3) => this.settingOption(key3));
+      const options = settingGroups.flatMap(({ keys, icon: icon2 }) => keys.filter((key3) => controls2[key3]).map((key3) => this.settingOption(key3, icon2)));
       options.push(this.mobileTool("connection"));
       if (config.service.startsWith("deepl")) options.push(this.mobileTool("usage"));
       options.push(
         this.mobileTool("ignoreList"),
         this.mobileTool("cache"),
         this.mobileTool("export"),
-        { label: t("backToQuick"), run: () => this.quick(this.rt.active) }
+        { label: t("backToQuick"), icon: icons.settings, run: () => this.quick(this.rt.active) }
       );
       const text = [
-        summary.title,
-        summary.text,
-        "",
-        t("limits"),
-        this.settingsDetails(),
-        t("editLimits"),
-        "",
-        t("cache"),
-        this.cacheSummary()
-      ].join("\n");
+        block(summary.title, summary.text),
+        block(t("limits"), `${this.settingsDetails()}
+
+${t("editLimits")}`),
+        block(t("cacheStats"), this.cacheSummary())
+      ].join("\n\n");
       this.mobileSheet(t("allSettings"), text, options, () => this.settingsSheet());
     }
     settingsDetails() {
       const { t, config } = this.rt;
       return [
         ...["deepKey", "azureKey"].map((key3) => `${t(key3)}: ${t(config[key3] ? "configured" : "notConfigured")}`),
+        ...config.service === "azure" ? [
+          `${t("region")}: ${redact(config.region.trim(), config) || t("notConfigured")}`,
+          `${t("endpointLabel")}: ${redact(config.endpoint.trim() || azureDefault, config)}`
+        ] : [],
         ...["maxChars", "maxLines", "collapseAt", "concurrency", "maxEntries", "ttlDays"].map((key3) => `${t(key3)}: ${config[key3]}`)
       ].join("\n");
     }
@@ -2220,13 +2490,14 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
       const button = ({ run, ...spec }) => ({ ...spec, onPress: () => change(run) });
       const sections = [this.summary(channel)];
       const directions = ["incoming", "outgoing"];
-      if (!channel) sections.push({
-        type: rich ? "notice" : "text",
-        title: t("general"),
-        text: t(overridesReady ? "channelHint" : this.rt.account ? "storageError" : "noAccount")
-      });
+      if (!channel) {
+        const failed = !overridesReady && !!this.rt.account;
+        const notice = { title: t("general"), text: t(overridesReady ? "channelHint" : failed ? "storageError" : "noAccount") };
+        sections.push(rich ? { type: "notice", ...notice, ...failed && { variant: "danger" } } : { type: "text", ...notice });
+      }
       if (!overridesReady) sections.push({ type: "buttons", buttons: [{
         label: t("loadChannelSettings"),
+        primary: true,
         onPress: () => {
           if (!current()) return;
           if (!this.rt.account) void this.rt.ensureAccount();
@@ -2234,6 +2505,7 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
         }
       }] });
       if (channel) {
+        sections.push({ type: "text", title: t("channelSettings"), text: "" });
         const prefs = this.rt.preferences(channel);
         const buttons = [];
         for (const key3 of directions) {
@@ -2246,8 +2518,22 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
             onToggle: (value) => change(() => this.rt.set("channel", channel, { [key3]: value }))
           });
         }
-        if (!rich) sections.push({ type: "buttons", buttons });
+        if (rich) sections.push(...this.channelTargets(channel, change));
+        else sections.push({ type: "buttons", buttons });
+        const shot = button(this.shot(channel));
+        sections.push({ type: "buttons", buttons: [
+          rich ? { ...shot, primary: true, size: "medium" } : { ...shot, label: t("oncePanel"), primary: this.rt.once.has(channel) },
+          { label: t("languages"), icon, onPress: () => {
+            if (current()) void this.languages("channel", channel, origin);
+          } },
+          button(this.korean(channel))
+        ] });
+        sections.push({ type: "buttons", align: "spread", buttons: [
+          button(this.resetOption("channel", channel)),
+          button(this.ignore("channel", channel))
+        ] });
       }
+      sections.push({ type: "text", title: t("globalSettings"), text: "" });
       const globals = [];
       const globalSwitch = (key3, title) => {
         const onToggle = (value) => change(() => this.rt.setSetting(key3, value));
@@ -2267,40 +2553,23 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
       const connection = { label: t("connection"), onPress: () => {
         if (current()) void this.open("connection");
       } };
-      if (channel) {
-        if (rich) sections.push(...this.channelTargets(channel, change));
-        const shot = button(this.shot(channel));
-        sections.push({ type: "buttons", buttons: [
-          rich ? { ...shot, primary: true, size: "medium" } : { ...shot, label: t("oncePanel"), primary: this.rt.once.has(channel) },
-          button(this.korean(channel)),
-          { label: t("languages"), icon, onPress: () => {
-            if (current()) void this.languages("channel", channel, origin);
-          } }
-        ] });
-        sections.push({ type: "buttons", align: "spread", buttons: [
-          button(this.resetOption("channel", channel)),
-          ignoreList,
-          button(this.ignore("channel", channel))
-        ] });
-      }
       const allSettings = { label: t("allSettings"), onPress: () => {
         if (current()) this.settingsPage();
       } };
       sections.push(
-        { type: "code", title: t("cache"), text: this.cacheSummary() },
-        { type: "buttons", buttons: [
+        { type: "code", title: t("cacheStats"), text: this.cacheSummary() },
+        { type: "buttons", title: t("tools"), buttons: [
           allSettings,
           ...guild ? [{ label: t("serverSettings"), onPress: () => {
             if (current()) void this.choose(this.scopeOptions("guild", guild), void 0, origin);
-          } }] : [],
-          ...channel ? [] : [ignoreList],
-          connection,
-          clear
-        ] }
+          } }] : []
+        ] },
+        { type: "buttons", align: "spread", buttons: [ignoreList, connection, clear] }
       );
       this.page?.close();
       const page = this.page = phoenix.ui.openPage({ title: t("status"), sections });
       this.awaitingAccount = !this.rt.account;
+      if (channel) this.loadNames(channel);
       if (channel && !guilds.has(channel)) {
         void this.rt.resolveGuild(channel).then((resolved) => {
           if (resolved && guilds.get(channel) && this.rt.valid(generation) && current() && !origin.pending && this.rt.active === channel && this.rt.activeEpoch === activeEpoch) origin.refresh();
@@ -2312,8 +2581,9 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
       const rich = this.richPage;
       const current = () => this.page === page;
       const sections = [];
-      const group = (heading, keys, text = "") => {
-        sections.push({ type: "text", title: heading, text });
+      for (const { title: heading, hint, keys } of settingGroups) {
+        if (rich && heading === "general") sections.push({ type: "notice", title: t(heading), text: t("privacy") });
+        else sections.push({ type: "text", title: t(heading), text: !rich && hint ? t(hint) : "" });
         for (const key3 of keys) {
           const spec = controls2[key3];
           if (!spec) continue;
@@ -2334,7 +2604,7 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
               label: `${title} · ${options.find((item) => item.value === value)?.label}`,
               onPress: () => {
                 if (current()) void this.choose(options.map((item) => ({
-                  label: item.label,
+                  label: mark(item.label, item.value === value),
                   run: () => change(item.value)
                 })), current);
               }
@@ -2342,12 +2612,7 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
             else sections.push({ type: "select", title, description, value: String(value), options, onChange: change });
           }
         }
-      };
-      group(t("general"), ["locale", "service", "fallback", "confidence", "showAdvanced"], t("privacy"));
-      group(t("receive"), ["incoming", "inFrom", "inTo"]);
-      group(t("sendLabel"), ["outgoing", "outFrom", "outTo", "preview", "mobileMode", "shortcuts"]);
-      group(t("appearance"), ["replaceMessageContent", "showOriginal", "display", "simpleMode"]);
-      group(t("filters"), ["skipCode", "skipBots", "skipOwn", "skipSame", "skipTranslated", "showFailureReasons"]);
+      }
       const tool = (panel) => ({
         label: t(panel === "cache" ? "clear" : panel),
         onPress: () => {
@@ -2355,12 +2620,12 @@ ${t("hits")}: ${stats.hits} · ${t("misses")}: ${stats.misses}`;
         }
       });
       sections.push(
-        { type: "buttons", buttons: [tool("connection"), ...config.service.startsWith("deepl") ? [tool("usage")] : []] },
-        { type: "buttons", buttons: [tool("ignoreList"), tool("cache"), tool("export")] },
-        { type: "code", title: t("cache"), text: this.cacheSummary() },
+        { type: "buttons", title: t("tools"), buttons: [{ ...tool("connection"), primary: true }, ...config.service.startsWith("deepl") ? [tool("usage")] : []] },
+        { type: "buttons", align: "spread", buttons: [tool("ignoreList"), tool("export"), tool("cache")] },
+        { type: "code", title: t("cacheStats"), text: this.cacheSummary() },
         { type: "text", title: t("limits"), text: this.settingsDetails() },
         { type: "text", text: t("editLimits") },
-        { type: "buttons", buttons: [{ label: t("backToQuick"), onPress: () => {
+        { type: "buttons", buttons: [{ label: t("backToQuick"), primary: true, onPress: () => {
           if (current()) void this.open("status");
         } }] }
       );
@@ -2448,14 +2713,14 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
       }
       if (panel === "usage" || panel === "connection") {
         try {
-          const message = await this.rt.queue.request(null, "interactive", (active2) => panel === "usage" ? usage(http, config).then((data) => this.usageSummary(data)) : translate(http, {
+          const message = await this.rt.queue.request(null, "interactive", (active2, context) => panel === "usage" ? usage(http, config).then((data) => this.usageSummary(data)) : translate(http, {
             service: config.service,
             deepKey: config.deepKey,
             azureKey: config.azureKey,
             endpoint: config.endpoint,
             region: config.region,
             fallback: false
-          }, "Hello", "en", "ko", active2).then(() => t("connected"))).promise;
+          }, "Hello", "en", "ko", active2, context).then(() => t("connected"))).promise;
           if (!this.rt.valid(generation) || this.rt.mobile && origin && !origin.current()) return;
           if (panel === "connection") return phoenix.ui.toast(message);
           let choice;
@@ -2484,41 +2749,8 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
   };
 
   // src/sunbird/incoming.ts
-  var historyLimit = 32;
   var retainedMessages = 1500;
   var editDelayMs = 350;
-  function mobileText(text) {
-    let visible = "";
-    let hidden = false;
-    let block = "";
-    for (const line of text.split(/\r\n?|\n/)) {
-      const match = fence.exec(line);
-      if (block && !hidden) {
-        if (match && match[1].startsWith(block) && !match[2].trim()) block = "";
-        else visible += line + "\n";
-        continue;
-      }
-      if (!hidden && match && !match[2].includes(match[1])) {
-        block = match[1];
-        continue;
-      }
-      let start = 0;
-      for (const token of line.matchAll(/\\.|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|`{3,}|~{3,}|\|\|/g)) {
-        const part = token[0];
-        if (block) {
-          if (part.startsWith(block)) block = "";
-        } else if (part === "||") {
-          if (!hidden) visible += line.slice(start, token.index) + "▰▰▰";
-          else start = token.index + part.length;
-          hidden = !hidden;
-        } else if (hidden && !token[1] && (match?.[1] === part || line.slice(0, token.index).endsWith("||")) && (part.startsWith("```") || part.startsWith("~~~"))) {
-          block = part;
-        }
-      }
-      if (!hidden) visible += line.slice(start) + "\n";
-    }
-    return visible.replace(/<a?:([\w~]+):\d+>/g, ":$1:").replace(/<(\/[^:>]+):\d+>/g, "$1").replace(/<(@[!&]?|#)(\d+)>/g, "$1$2").replace(/^(?:>+ |-# |#{1,3} )+/gm, "").replace(/(\*\*?|\b__?|~~|`+)(.+?)\1/g, "$2").trimEnd();
-  }
   function format(text, quoted, limit) {
     const collapsed = limit > 0 && text.length > limit;
     if (collapsed) {
@@ -2530,18 +2762,18 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
       }
       text = text.slice(0, end).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
     }
-    let block = "";
+    let block2 = "";
     let spoiler = false;
     let hiddenFence = "";
     let pending = "";
     const lines = text.split(/\r\n?|\n/).flatMap((line, index, source) => {
       const match = spoiler ? null : fence.exec(line);
-      if (block) {
-        if (match && match[1].startsWith(block) && !match[2].trim()) block = "";
+      if (block2) {
+        if (match && match[1].startsWith(block2) && !match[2].trim()) block2 = "";
         return line;
       }
       if (match && !match[2].includes(match[1])) {
-        block = match[1];
+        block2 = match[1];
         return line;
       }
       if (!hiddenFence && spoiler) pending = "||";
@@ -2565,7 +2797,7 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
       pending = "";
       return (quoted ? "> " : "") + (content === "||||" ? "" : content);
     });
-    if (block) lines.push(block);
+    if (block2) lines.push(block2);
     if (collapsed && fence.test(lines.at(-1) ?? "")) lines.push("");
     return lines.join("\n") + (collapsed ? "…" : "");
   }
@@ -2574,6 +2806,8 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
     const rows = /* @__PURE__ */ new Map();
     const lookups = /* @__PURE__ */ new Map();
     const held = /* @__PURE__ */ new Set();
+    const pending = [];
+    let cancelDrain;
     const deleted = /* @__PURE__ */ new Set();
     const redraw = (id) => accessory.update?.(id);
     const collapsible = (text) => rt.collapseAt > 0 && text.length > rt.collapseAt;
@@ -2642,7 +2876,15 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
     }
     function drop(id) {
       const row = rows.get(id);
-      if (row) held.delete(row);
+      if (row) {
+        held.delete(row);
+        const index = pending.indexOf(row);
+        if (index >= 0) pending.splice(index, 1);
+        if (!pending.length) {
+          cancelDrain?.();
+          cancelDrain = void 0;
+        }
+      }
       row?.ticket?.cancel();
       row?.cancelEdit?.();
       rows.delete(id);
@@ -2723,7 +2965,7 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
           old.author = old.raw.author ?? old.author;
           if (old.shown && complete(message) && (old.replaced !== void 0 || upgrade)) present(old);
         }
-        if (mode === "history") void run(old, false, false, true);
+        if (mode === "live") void run(old, false);
         return old;
       }
       drop(id);
@@ -2756,7 +2998,7 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
         row.cancelEdit = void 0;
         void run(row, false);
       });
-      else if (mode !== "lookup") void run(row, false, false, mode === "history");
+      else if (mode === "live") void run(row, false);
       if (old?.result || old?.reason) redraw(id);
       return row;
     }
@@ -2785,9 +3027,30 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
       lookups.set(id, task);
       return task;
     }
+    function drain() {
+      const row = pending.pop();
+      cancelDrain = pending.length ? rt.scheduler.after(0, drain) : void 0;
+      if (rt.viewPending) held.add(row);
+      else if (row.raw.channel_id === rt.active) void run(row, false, false, true);
+    }
+    function enqueue(row) {
+      if (row.attempted || row.cancelEdit || !rt.mayReceive || pending.includes(row)) return;
+      const { id } = row.raw;
+      const digits = (value) => /^\d+$/.test(value) ? value.length : 0;
+      const length = digits(id);
+      let index = pending.length;
+      while (index) {
+        const previous = pending[index - 1].raw.id;
+        const size = digits(previous);
+        if (size < length || size === length && previous <= id) break;
+        index--;
+      }
+      pending.splice(index, 0, row);
+      cancelDrain ??= rt.scheduler.after(0, drain);
+    }
     function releaseHeld(channel) {
       for (const row of held) {
-        if (row.raw.channel_id === channel && rows.get(row.raw.id) === row) void run(row, false, false, true);
+        if (row.raw.channel_id === channel && rows.get(row.raw.id) === row) enqueue(row);
       }
       held.clear();
     }
@@ -2804,20 +3067,20 @@ ${time(data.start_time)} → ${time(data.end_time)}`);
           if (!rt.account || !rt.mayReceive && !recovery.has(ctx.messageId) || deleted.has(ctx.messageId)) return;
           const epoch = rt.generation;
           const view = channel ? void 0 : rt.reserveView(releaseHeld);
-          void lookup(ctx).then((found) => {
+          void lookup(ctx).then(() => {
             if (!rt.valid(epoch)) return;
-            const current = found && rows.get(ctx.messageId) === found ? found : void 0;
+            const current = rows.get(ctx.messageId);
             if (rt.viewPending) {
               if (current) held.add(current);
               if (view === rt.activeEpoch) rt.track(current?.raw.channel_id ?? "");
             } else if (current && current.raw.channel_id === rt.active) {
-              void run(current, false, false, true);
+              enqueue(current);
             }
           });
           return;
         }
         if (ctx.message?.id === ctx.messageId) row = remember(ctx.message, "lookup") ?? row;
-        if (!row.attempted) void run(row, false, false, true);
+        enqueue(row);
         if (row.reason) return { markup: !rt.mobile, text: (rt.mobile ? "" : "-# ") + row.reason };
         if (!row.result || !row.shown) return;
         const { detected } = row.result;
@@ -2878,15 +3141,9 @@ ${rt.mobile ? "" : "-# "}${footer}` : ""),
       if (!channel || response.status !== 200) return;
       if (!rt.account) void rt.ensureAccount();
       rt.track(channel);
-      const epoch = rt.generation;
       const list = response.json();
       if (!Array.isArray(list)) return;
-      const batch = list.slice(0, historyLimit);
-      rt.scheduler.after(0, () => {
-        if (rt.valid(epoch)) {
-          for (const message of batch) if (message?.channel_id === channel) remember(message, "history");
-        }
-      });
+      for (const message of list) if (message?.channel_id === channel) remember(message, "history");
     }));
     function action(key3, icon2, visible, press) {
       rt.localized(() => phoenix.ui.addMessageAction({
@@ -3082,6 +3339,11 @@ ${rt.mobile ? "" : "-# "}${footer}` : ""),
       async function attempt(retry) {
         if (!current()) return false;
         const { outFrom, outTo } = rt.preferences(channel);
+        const comparison = (outcome) => `${languageName(outFrom, rt.locale)} → ${languageName(outTo, rt.locale)}
+${outcome}
+
+${t("original")}
+${content}`;
         let text;
         try {
           text = (await rt.request(channel, content, masked, outFrom, outTo, true, retry).promise).text;
@@ -3089,7 +3351,8 @@ ${rt.mobile ? "" : "-# "}${footer}` : ""),
           if (!current()) return false;
           const action = await choice(phoenix.ui.showSheet({
             title: t("failed"),
-            text: rt.error(error),
+            text: comparison(rt.error(error)),
+            monospace: false,
             options: [t("retry"), t("originalSend"), t("copyOriginal"), t("cancel")]
           }));
           if (!current()) return false;
@@ -3101,7 +3364,7 @@ ${rt.mobile ? "" : "-# "}${footer}` : ""),
         if (!current()) return false;
         if (repost || rt.config.preview) {
           const options = [t("translatedSend"), t("originalSend"), t("copyTranslation"), t("cancel")];
-          const action = await choice(repost ? phoenix.ui.showSheet({ title: t("previewTitle"), text, options }) : phoenix.ui.choose({ title: t("previewTitle"), message: text, options: options.slice(0, 3) }));
+          const action = await choice(repost ? phoenix.ui.showSheet({ title: t("previewTitle"), text: comparison(text), monospace: false, options }) : phoenix.ui.choose({ title: t("previewTitle"), message: comparison(text), options: options.slice(0, 3) }));
           if (!current()) return false;
           if (action === 1) text = content;
           else if (action === 2) {

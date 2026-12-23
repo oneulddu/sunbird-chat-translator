@@ -1,5 +1,6 @@
 import { normalize, type Service } from "./languages.ts";
 import { messageChunks } from "./text.ts";
+import type { RequestContext } from "./queue.ts";
 
 export interface Provider {
     service: Service;
@@ -17,7 +18,7 @@ export interface Translation {
 }
 type Init = { method?: string; headers?: Record<string, string>; body?: object | string };
 export interface Http {
-    (url: string, init?: Init): Promise<{ ok: boolean; status: number; json<T>(): T; text?(): string }>;
+    (url: string, init?: Init): Promise<{ ok: boolean; status: number; headers?: Record<string, string | number>; json<T>(): T; text?(): string }>;
     warn?(message: string): void;
 }
 
@@ -53,7 +54,10 @@ export function azureEndpoint(value: string) {
     return `https://${host}${host.endsWith(".cognitiveservices.azure.com") ? "/translator/text/v3.0" : ""}/translate`;
 }
 
-async function request(http: Http, operation: string, url: string, init?: Init) {
+const MIN_HTTP_MS = 1000;
+const defaultRetryMs = 1000;
+type RateRetry = { context: RequestContext; active(): boolean; used: boolean };
+async function request(http: Http, operation: string, url: string, init?: Init, retry?: RateRetry): ReturnType<Http> {
     let response;
     try { response = await http(url, init); }
     catch (error) {
@@ -65,7 +69,20 @@ async function request(http: Http, operation: string, url: string, init?: Init) 
         switch (response.status) {
             case 401: case 403: throw new Error(operation === "Bing" ? "bingSession" : "auth");
             case 456: throw new Error("quota");
-            case 429: throw new Error("rate");
+            case 429: {
+                if (!retry || retry.used || !retry.active()) throw new Error("rate");
+                const { context, active } = retry;
+                const budget = context.deadline - Date.now() - MIN_HTTP_MS;
+                if (budget <= 0) throw new Error("rate");
+                const seconds = String(Object.entries(response.headers ?? {})
+                    .find(([key]) => key.toLowerCase() === "retry-after")?.[1]).trim();
+                const delay = /^\d+(?:\.\d+)?$/.test(seconds) ? Number(seconds) * 1000 : defaultRetryMs;
+                retry.used = true;
+                await context.delay(Math.min(delay, budget));
+                if (!active()) throw new Error("cancelled");
+                if (context.deadline - Date.now() < MIN_HTTP_MS) throw new Error("rate");
+                return request(http, operation, url, init);
+            }
             case 400: throw new Error("invalid");
             default: throw new Error("network");
         }
@@ -73,8 +90,8 @@ async function request(http: Http, operation: string, url: string, init?: Init) 
     return response;
 }
 
-async function json<T>(http: Http, operation: string, url: string, init?: Init): Promise<T> {
-    const response = await request(http, operation, url, init);
+async function json<T>(http: Http, operation: string, url: string, init?: Init, retry?: RateRetry): Promise<T> {
+    const response = await request(http, operation, url, init, retry);
     try { return response.json<T>(); }
     catch {
         http.warn?.(`${operation}: invalid JSON`);
@@ -102,7 +119,7 @@ function encode(value: string) {
     } catch { throw new Error("invalid"); }
 }
 
-function bingConfig(response: Awaited<ReturnType<Http>>, bootstrapId: number) {
+function bingConfig(response: Awaited<ReturnType<Http>>) {
     let html;
     try { html = response.text?.(); }
     catch { throw new Error("response"); }
@@ -120,18 +137,48 @@ function bingConfig(response: Awaited<ReturnType<Http>>, bootstrapId: number) {
         typeof token !== "string" || !token || token.length > bingTokenUnits ||
         !Number.isFinite(lifetime) || lifetime < 0) throw new Error("response");
     return {
-        bootstrapId, ig: encode(ig), iid: encode(iid), key, token: encode(token),
+        ig: encode(ig), iid: encode(iid), key, token: encode(token),
         expires: Date.now() + Math.max(bingMinLifetimeMs, lifetime) - bingRefreshMarginMs
     };
 }
 
-type BingSession = { sequence: number; bootstrapId: number; config?: ReturnType<typeof bingConfig> };
+type BingSession = {
+    sequence: number;
+    config?: ReturnType<typeof bingConfig>;
+    pending?: { active(): boolean; ready: Promise<void> };
+};
 const bingSessions = new WeakMap<Http, BingSession>();
 
-async function bing(http: Http, text: string, source: string, target: string, active: () => boolean) {
+async function bootstrap(http: Http, session: BingSession, active: () => boolean, context?: RequestContext) {
+    while (!session.config || Date.now() >= session.config.expires) {
+        if (!active()) throw new Error("cancelled");
+        const pending = session.pending;
+        if (pending?.active()) {
+            await (context ? context.wait(pending.ready) : pending.ready);
+            continue;
+        }
+        const page = request(http, "Bing", bingPage, {
+            method: "GET", headers: { Accept: "text/html", "User-Agent": bingAgent }
+        });
+        let release!: () => void;
+        const ready = new Promise<void>(resolve => { release = resolve; });
+        session.pending = { active, ready };
+        try {
+            const response = await (context ? context.wait(page) : page);
+            if (!active()) throw new Error("cancelled");
+            session.config = bingConfig(response);
+        } finally {
+            if (session.pending?.ready === ready) delete session.pending;
+            release();
+        }
+    }
+    return session.config;
+}
+
+async function bing(http: Http, text: string, source: string, target: string, active: () => boolean, retry?: RateRetry) {
     let session = bingSessions.get(http);
     if (!session) {
-        session = { sequence: 0, bootstrapId: 0 };
+        session = { sequence: 0 };
         bingSessions.set(http, session);
     }
     const from = source === "auto" ? "auto-detect" : source;
@@ -144,16 +191,8 @@ async function bing(http: Http, text: string, source: string, target: string, ac
         }
         for (let retried = false; ; retried = true) {
             if (!active()) throw new Error("cancelled");
-            if (!session.config || Date.now() >= session.config.expires) {
-                const bootstrapId = ++session.bootstrapId;
-                const response = await request(http, "Bing", bingPage, {
-                    method: "GET", headers: { Accept: "text/html", "User-Agent": bingAgent }
-                });
-                if (!active()) throw new Error("cancelled");
-                if (!session.config || session.config.bootstrapId < bootstrapId || Date.now() >= session.config.expires)
-                    session.config = bingConfig(response, bootstrapId);
-            }
-            const config = session.config;
+            const config = await bootstrap(http, session, active, retry?.context);
+            if (!active()) throw new Error("cancelled");
             const body = `fromLang=${encode(from)}&text=${encode(content)}&token=${config.token}&key=${config.key}&to=${encode(target)}&tryFetchingGenderDebiasedTranslations=false`;
             if (body.length > bingBodyBytes) throw new Error("tooLong");
             const url = `${bingOrigin}/ttranslatev3?isVertical=1&&IG=${config.ig}&IID=${config.iid}&SFX=${++session.sequence}&ref=TThis&edgepdftranslator=1`;
@@ -162,12 +201,12 @@ async function bing(http: Http, text: string, source: string, target: string, ac
                     "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
                     Accept: "application/json", Origin: bingOrigin, Referer: bingPage, "User-Agent": bingAgent
                 }
-            });
+            }, retry);
+            if (!active()) throw new Error("cancelled");
             if (!Array.isArray(root)) {
                 if (!root || typeof root !== "object" || !Object.hasOwn(root, "statusCode"))
                     throw new Error("response");
                 if (session.config === config) delete session.config;
-                if (!active()) throw new Error("cancelled");
                 if (retried) throw new Error("bingSession");
                 continue;
             }
@@ -224,8 +263,9 @@ export async function usage(http: Http, provider: Provider): Promise<Usage> {
 }
 
 export async function translate(http: Http, provider: Provider, text: string, from: string, to: string,
-    active: () => boolean = () => true): Promise<Translation> {
+    active: () => boolean = () => true, context?: RequestContext): Promise<Translation> {
     const { service } = provider;
+    const retry = context && { context, active, used: false };
     const source = normalize(from, service, true);
     const target = normalize(to, service);
     let translated: string | undefined, detected: string | undefined, confidence: number | undefined;
@@ -233,13 +273,13 @@ export async function translate(http: Http, provider: Provider, text: string, fr
         const data = await json<{
             sentences: { trans?: string }[]; src?: string; confidence?: number;
             ld_result?: { srclangs?: string[]; srclangs_confidences?: number[] };
-        }>(http, "Google", `https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dj=1&sl=${source}&tl=${target}&q=${encodeURIComponent(text)}`);
+        }>(http, "Google", `https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dj=1&sl=${source}&tl=${target}&q=${encodeURIComponent(text)}`, undefined, retry);
         if (!Array.isArray(data?.sentences)) throw new Error("response");
         translated = data.sentences.map(s => typeof s?.trans === "string" ? s.trans : "").join("");
         detected = data.src ?? data.ld_result?.srclangs?.[0];
         confidence = data.confidence ?? data.ld_result?.srclangs_confidences?.[0];
     } else if (service === "bing") {
-        ({ translated, detected } = await bing(http, text, source, target, active));
+        ({ translated, detected } = await bing(http, text, source, target, active, retry));
     } else if (service === "azure") {
         const url = `${azureEndpoint(provider.endpoint)}?api-version=3.0&to=${target}${source === "auto" ? "" : `&from=${source}`}`;
         const headers: Record<string, string> = { "Content-Type": "application/json", "Ocp-Apim-Subscription-Key": key(provider.azureKey) };
@@ -257,7 +297,7 @@ export async function translate(http: Http, provider: Provider, text: string, fr
             detected = data?.translations?.[0]?.detected_source_language;
         } catch (error) {
             if (provider.fallback && error instanceof Error && error.message === "quota" && active())
-                return translate(http, { ...provider, service: "google" }, text, from, to, active);
+                return translate(http, { ...provider, service: "google" }, text, from, to, active, context);
             throw error;
         }
     }

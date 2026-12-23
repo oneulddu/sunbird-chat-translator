@@ -1,7 +1,7 @@
 import { languageName } from "../core/languages.ts";
 import { redact, type Translation } from "../core/providers.ts";
 import { type Ticket } from "../core/queue.ts";
-import { acceptAuthor, displayable, fence, lowConfidence, prepare, skipReason } from "../core/text.ts";
+import { acceptAuthor, displayable, fence, lowConfidence, mobileText, prepare, skipReason } from "../core/text.ts";
 import type { Controls } from "./controls.ts";
 import { channelOf, messagesFilter, on, type Runtime } from "./runtime.ts";
 
@@ -21,47 +21,8 @@ interface Row {
     expanded: boolean;
     attempted: boolean;
 }
-const historyLimit = 32;
 const retainedMessages = 1500;
 const editDelayMs = 350;
-
-function mobileText(text: string) {
-    let visible = "";
-    let hidden = false;
-    let block = "";
-    for (const line of text.split(/\r\n?|\n/)) {
-        const match = fence.exec(line);
-        if (block && !hidden) {
-            if (match && match[1].startsWith(block) && !match[2].trim()) block = "";
-            else visible += line + "\n";
-            continue;
-        }
-        if (!hidden && match && !match[2].includes(match[1])) {
-            block = match[1];
-            continue;
-        }
-        let start = 0;
-        for (const token of line.matchAll(/\\.|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|`{3,}|~{3,}|\|\|/g)) {
-            const part = token[0];
-            if (block) {
-                if (part.startsWith(block)) block = "";
-            } else if (part === "||") {
-                if (!hidden) visible += line.slice(start, token.index) + "▰▰▰";
-                else start = token.index + part.length;
-                hidden = !hidden;
-            } else if (hidden && !token[1] && (match?.[1] === part || line.slice(0, token.index).endsWith("||")) &&
-                (part.startsWith("```") || part.startsWith("~~~"))) {
-                block = part;
-            }
-        }
-        if (!hidden) visible += line.slice(start) + "\n";
-    }
-    return visible.replace(/<a?:([\w~]+):\d+>/g, ":$1:")
-        .replace(/<(\/[^:>]+):\d+>/g, "$1")
-        .replace(/<(@[!&]?|#)(\d+)>/g, "$1$2")
-        .replace(/^(?:>+ |-# |#{1,3} )+/gm, "")
-        .replace(/(\*\*?|\b__?|~~|`+)(.+?)\1/g, "$2").trimEnd();
-}
 
 function format(text: string, quoted: boolean, limit: number) {
     const collapsed = limit > 0 && text.length > limit;
@@ -120,6 +81,8 @@ export function incoming(rt: Runtime, controls: Controls) {
     const rows = new Map<string, Row>();
     const lookups = new Map<string, Promise<Row | undefined>>();
     const held = new Set<Row>();
+    const pending: Row[] = [];
+    let cancelDrain: (() => void) | undefined;
     const deleted = new Set<string>();
     const redraw = (id: string) => accessory.update?.(id);
     const collapsible = (text: string) => rt.collapseAt > 0 && text.length > rt.collapseAt;
@@ -186,7 +149,15 @@ export function incoming(rt: Runtime, controls: Controls) {
 
     function drop(id: string) {
         const row = rows.get(id);
-        if (row) held.delete(row);
+        if (row) {
+            held.delete(row);
+            const index = pending.indexOf(row);
+            if (index >= 0) pending.splice(index, 1);
+            if (!pending.length) {
+                cancelDrain?.();
+                cancelDrain = undefined;
+            }
+        }
         row?.ticket?.cancel();
         row?.cancelEdit?.();
         rows.delete(id);
@@ -270,7 +241,7 @@ export function incoming(rt: Runtime, controls: Controls) {
                 old.author = old.raw.author ?? old.author;
                 if (old.shown && complete(message) && (old.replaced !== undefined || upgrade)) present(old);
             }
-            if (mode === "history") void run(old, false, false, true);
+            if (mode === "live") void run(old, false);
             return old;
         }
         drop(id);
@@ -301,7 +272,7 @@ export function incoming(rt: Runtime, controls: Controls) {
             row.cancelEdit = undefined;
             void run(row, false);
         });
-        else if (mode !== "lookup") void run(row, false, false, mode === "history");
+        else if (mode === "live") void run(row, false);
         if (old?.result || old?.reason) redraw(id);
         return row;
     }
@@ -329,9 +300,30 @@ export function incoming(rt: Runtime, controls: Controls) {
         return task;
     }
 
+    function drain() {
+        const row = pending.pop()!;
+        cancelDrain = pending.length ? rt.scheduler.after(0, drain) : undefined;
+        if (rt.viewPending) held.add(row);
+        else if (row.raw.channel_id === rt.active) void run(row, false, false, true);
+    }
+    function enqueue(row: Row) {
+        if (row.attempted || row.cancelEdit || !rt.mayReceive || pending.includes(row)) return;
+        const { id } = row.raw;
+        const digits = (value: string) => /^\d+$/.test(value) ? value.length : 0;
+        const length = digits(id);
+        let index = pending.length;
+        while (index) {
+            const previous = pending[index - 1].raw.id;
+            const size = digits(previous);
+            if (size < length || size === length && previous <= id) break;
+            index--;
+        }
+        pending.splice(index, 0, row);
+        cancelDrain ??= rt.scheduler.after(0, drain);
+    }
     function releaseHeld(channel: string) {
         for (const row of held) {
-            if (row.raw.channel_id === channel && rows.get(row.raw.id) === row) void run(row, false, false, true);
+            if (row.raw.channel_id === channel && rows.get(row.raw.id) === row) enqueue(row);
         }
         held.clear();
     }
@@ -349,20 +341,20 @@ export function incoming(rt: Runtime, controls: Controls) {
                 const epoch = rt.generation;
                 // Render order owns the view, even when multiple renders share one query.
                 const view = channel ? undefined : rt.reserveView(releaseHeld);
-                void lookup(ctx).then(found => {
+                void lookup(ctx).then(() => {
                     if (!rt.valid(epoch)) return;
-                    const current = found && rows.get(ctx.messageId) === found ? found : undefined;
+                    const current = rows.get(ctx.messageId);
                     if (rt.viewPending) {
                         if (current) held.add(current);
                         if (view === rt.activeEpoch) rt.track(current?.raw.channel_id ?? "");
                     } else if (current && current.raw.channel_id === rt.active) {
-                        void run(current, false, false, true);
+                        enqueue(current);
                     }
                 });
                 return;
             }
             if (ctx.message?.id === ctx.messageId) row = remember(ctx.message, "lookup") ?? row;
-            if (!row.attempted) void run(row, false, false, true);
+            enqueue(row);
             if (row.reason) return { markup: !rt.mobile, text: (rt.mobile ? "" : "-# ") + row.reason };
             if (!row.result || !row.shown) return;
             const { detected } = row.result;
@@ -422,13 +414,9 @@ export function incoming(rt: Runtime, controls: Controls) {
         if (!channel || response.status !== 200) return;
         if (!rt.account) void rt.ensureAccount();
         rt.track(channel);
-        const epoch = rt.generation;
         const list = response.json<Message[]>();
         if (!Array.isArray(list)) return;
-        const batch = list.slice(0, historyLimit);
-        rt.scheduler.after(0, () => {
-            if (rt.valid(epoch)) for (const message of batch) if (message?.channel_id === channel) remember(message, "history");
-        });
+        for (const message of list) if (message?.channel_id === channel) remember(message, "history");
     }));
 
     function action(key: "translate" | "copyTranslation" | "hide" | "showTranslation" | "menu", icon: string,

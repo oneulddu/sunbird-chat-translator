@@ -1,5 +1,6 @@
+import type { Label } from "../core/i18n.ts";
 import { googleCode, languageName, languageOptionCode, languageOptions, services } from "../core/languages.ts";
-import { translate, usage, type Usage } from "../core/providers.ts";
+import { azureDefault, redact, translate, usage, type Usage } from "../core/providers.ts";
 import type { Scope } from "../core/text.ts";
 import { http, type Runtime } from "./runtime.ts";
 import type { Panel, SettingKey } from "./settings.ts";
@@ -9,25 +10,48 @@ type Direction = "incoming" | "outgoing";
 type PageOrigin = { current(): boolean; refresh(): void; pending: number };
 type Option = { label: string; icon?: string; danger?: boolean; run(origin?: PageOrigin): void };
 const icon = "res://ic_mana_language";
+const icons = {
+    receive: "res://ic_mana_download", send: "res://ic_mana_send", view: "res://ic_mana_eye", settings: "res://ic_mana_settings",
+    refresh: "res://ic_mana_refresh", block: "res://ic_mana_block", copy: "message.actions.copy", remove: "message.actions.delete"
+};
+const toolIcons: Record<Exclude<Panel, "status">, string> = {
+    connection: icons.refresh, usage: icons.view, ignoreList: icons.block, cache: icons.remove, export: icons.copy
+};
+const settingGroups: { title: Label; icon: string; hint?: Label; keys: SettingKey[] }[] = [
+    { title: "general", icon: icons.settings, hint: "privacy", keys: ["locale", "service", "fallback", "confidence", "showAdvanced"] },
+    { title: "receive", icon: icons.receive, hint: "incomingHint", keys: ["incoming", "inFrom", "inTo"] },
+    { title: "sendLabel", icon: icons.send, hint: "outgoingHint", keys: ["outgoing", "outFrom", "outTo", "preview", "mobileMode", "shortcuts"] },
+    { title: "appearance", icon: icons.view, hint: "displayHint", keys: ["replaceMessageContent", "showOriginal", "display", "simpleMode"] },
+    { title: "filters", icon: icons.settings, keys: ["skipCode", "skipBots", "skipOwn", "skipSame", "skipTranslated", "showFailureReasons"] }
+];
+const mark = (label: string, active: boolean) => active ? `✓ ${label}` : label;
+const block = (title: string, text: string) => `── ${title} ──\n${text}`;
 const svg = '<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M2 5h13M8 2v3m4 0c-1 6-5 10-10 12m3-9c1 3 4 6 7 7m0 7 5-13 5 13m-8-5h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
-const enabledTint = 0xff23a55a;
-const oneShotTint = 0xfff0b232;
+function iconTint(incoming: boolean, outgoing: boolean, once: boolean) {
+    if (once) return 0xfff0b232;
+    if (incoming) return outgoing ? 0xffa855f7 : 0xff23a559;
+    return outgoing ? 0xff38bdf8 : null;
+}
 const scopes = ["guild", "channel", "user"] as const;
 const validId = /^[1-9]\d{0,19}$/;
 
-async function displayName(scope: Scope, id: string) {
+async function storedName(scope: Scope, id: string) {
     const table = { guild: "guilds", channel: "channels", user: "users" }[scope];
     const padded = id.padStart(20, "0");
     try {
         const [row] = await phoenix.stores.sql<{ v: string }>(
             `SELECT CAST(v AS TEXT) AS v FROM ${table} WHERE k = ? OR k = ? OR k LIKE ? LIMIT 1`, id, padded, "%:" + padded);
-        if (!row) return id;
+        if (!row) return;
         const data = JSON.parse(row.v);
         const name = scope === "user" ? data.global_name || data.username : data.name;
-        return typeof name === "string" && name.trim() ? `${name} · ${id}` : id;
+        return typeof name === "string" && name.trim() ? name : undefined;
     } catch {
-        return id;
+        return;
     }
+}
+async function displayName(scope: Scope, id: string) {
+    const name = await storedName(scope, id);
+    return name ? `${name} · ${id}` : id;
 }
 
 export class Controls {
@@ -42,6 +66,8 @@ export class Controls {
     private page?: Phoenix.PageHandle;
     private awaitingAccount = false;
     private shortcuts: Phoenix.Remover[] = [];
+    private names = new Map<string, string | undefined>();
+    private namesAccount = "";
     constructor(rt: Runtime) {
         this.rt = rt;
         this.header = phoenix.ui.addHeaderButton({
@@ -59,6 +85,10 @@ export class Controls {
         rt.handles.push(this.header, this.composer);
         rt.handles.push(() => this.removeShortcuts());
         rt.onReset(() => {
+            if (rt.disposed || this.namesAccount !== rt.account) {
+                this.names = new Map();
+                this.namesAccount = rt.account;
+            }
             const pending = this.awaitingAccount;
             this.awaitingAccount = false;
             if (pending && rt.account && !rt.disposed) return;
@@ -100,11 +130,36 @@ export class Controls {
             }
         }
         const { incoming, outgoing } = this.rt.preferences(active);
-        this.updateButton(this.header, { label: `${t("incoming")} · ${t(incoming ? "on" : "off")}`, tint: incoming ? enabledTint : null });
+        const tint = iconTint(incoming, outgoing, once.has(active));
+        this.updateButton(this.header, { label: `${t("incoming")} · ${t(incoming ? "on" : "off")}`, tint });
         this.updateButton(this.composer, {
             label: `${t("menu")}${once.has(active) ? " · 1×" : ""}`,
-            tint: once.has(active) ? oneShotTint : outgoing ? enabledTint : null
+            tint
         });
+    }
+    private loadNames(channel: string) {
+        const { names } = this;
+        const load = async (scope: Target, id: string) => {
+            const key = `${scope}:${id}`;
+            if (names.has(key)) return;
+            names.set(key, undefined);
+            // Return from the button press before the host starts any SQL.
+            await Promise.resolve();
+            if (this.names !== names) return;
+            const name = await storedName(scope, id);
+            if (this.names !== names) return;
+            if (name) names.set(key, scope === "channel" ? `#${name}` : name);
+            else names.delete(key);
+        };
+        void load("channel", channel);
+        const guild = this.rt.guilds.get(channel);
+        if (guild) void load("guild", guild);
+    }
+    private place(channel: string) {
+        const { t, guilds } = this.rt;
+        const guild = guilds.get(channel);
+        const name = (scope: Target, id: string) => `${t(scope)}: ${this.names.get(`${scope}:${id}`) ?? (id || "—")}`;
+        return name("channel", channel) + (guild ? `\n${name("guild", guild)}` : "");
     }
     private updateButton(button: Phoenix.ButtonRemover, patch: Phoenix.ButtonPatch) {
         const previous = this.buttonState.get(button);
@@ -148,7 +203,7 @@ export class Controls {
         return {
             label: ignored ? `${t("unignore")} · ${t(scope)}` :
                 t(scope === "channel" ? "ignoreChannel" : scope === "guild" ? "ignoreGuild" : "ignoreUser"),
-            icon: "res://ic_mana_block", danger: !ignored,
+            icon: icons.block, danger: !ignored,
             run: () => this.rt.set(scope, id, { ignored: ignored ? undefined : true })
         };
     }
@@ -170,10 +225,10 @@ export class Controls {
         if (this.rt.mobile) {
             if (this.sheet) return;
             const options: Option[] = entries.map(({ scope, id }, i) => ({
-                label: `${t("unignore")} · ${t(scope)} · ${names[i]}`,
+                label: `${t("unignore")} · ${t(scope)} · ${names[i]}`, icon: icons.block,
                 run: () => this.editIgnore(scope, id, false)
             }));
-            if (entries.length) options.push({ label: t("clearIgnores"), danger: true, run: () => this.rt.clearIgnores() });
+            if (entries.length) options.push({ label: t("clearIgnores"), icon: icons.remove, danger: true, run: () => this.rt.clearIgnores() });
             this.mobileSheet(t("ignoreList"), t("ignoreHelp") + (entries.length ? "" : `\n\n${t("noIgnores")}`),
                 options, () => this.ignoreList());
             return;
@@ -221,7 +276,7 @@ export class Controls {
         const displayed = this.values(scope, id)[key];
         return {
             label: `${name} · ${t(displayed ? "on" : "off")}`,
-            icon: key === "incoming" ? "res://ic_mana_download" : "res://ic_mana_send",
+            icon: key === "incoming" ? icons.receive : icons.send,
             run: () => this.toggle(scope, id, key, displayed)
         };
     }
@@ -236,9 +291,12 @@ export class Controls {
             label: `${t(key)} · ${languageName(values[key], locale)}`, icon,
             run: () => {
                 const options = languageOptions(locale, config.service, key.endsWith("From"));
+                const active = languageOptionCode(values[key], config.service);
                 void this.choose([
                     { label: t("reset"), run: () => this.rt.set(scope, id, { [key]: undefined }) },
-                    ...options.map(({ value, label }) => ({ label, run: () => this.rt.set(scope, id, { [key]: value }) }))
+                    ...options.map(({ value, label }) => ({
+                        label: mark(label, value === active), run: () => this.rt.set(scope, id, { [key]: value })
+                    }))
                 ], undefined, origin);
             }
         }));
@@ -248,7 +306,7 @@ export class Controls {
     private resetOption(scope: Target, id: string): Option {
         return {
             label: this.rt.t(scope === "channel" ? "resetChannel" : "resetGuild"),
-            icon: "res://ic_mana_refresh", danger: true,
+            icon: icons.refresh, danger: true,
             run: () => this.rt.set(scope, id, {
                 incoming: undefined, outgoing: undefined, inFrom: undefined, inTo: undefined, outFrom: undefined, outTo: undefined
             })
@@ -270,7 +328,7 @@ export class Controls {
         const prefs = channel === undefined ? config : this.rt.preferences(channel);
         const pair = (enabled: boolean, from: string, to: string) =>
             `${t(enabled ? "on" : "off")} · ${languageName(from, locale)} → ${languageName(to, locale)}`;
-        return { type: "text" as const, title: services[config.service], text: (channel === undefined ? "" : `${t("channel")}: ${channel || "—"}\n`) +
+        return { type: "text" as const, title: services[config.service], text: (channel === undefined ? "" : `${this.place(channel)}\n`) +
             `${t("receive")}: ${pair(prefs.incoming, prefs.inFrom, prefs.inTo)}\n` +
             `${t("sendLabel")}: ${pair(prefs.outgoing, prefs.outFrom, prefs.outTo)}` };
     }
@@ -283,7 +341,7 @@ export class Controls {
         const { t, once } = this.rt;
         return {
             label: `${t("oncePanel")} · ${t(once.has(channel) ? "on" : "off")}`,
-            icon: "res://ic_mana_send",
+            icon: icons.send,
             run: origin => {
                 if (!this.rt.ensureOverrides()) return;
                 if (!once.delete(channel)) once.add(channel);
@@ -299,29 +357,29 @@ export class Controls {
     }
     private mobileTool(panel: Exclude<Panel, "status">): Option {
         return {
-            label: this.rt.t(panel === "cache" ? "clear" : panel),
+            label: this.rt.t(panel === "cache" ? "clear" : panel), icon: toolIcons[panel],
             run: async origin => {
                 await this.open(panel, origin);
                 if (origin?.current() && (panel === "connection" || panel === "export")) origin.refresh();
             }
         };
     }
-    private settingOption(key: SettingKey): Option {
+    private settingOption(key: SettingKey, icon: string): Option {
         const { t, config, controls } = this.rt;
         const spec = controls[key]!;
         const title = key === "incoming" ? t("globalIn") : key === "outgoing" ? t("globalOut") : spec.title;
         const value = config[key];
         if (spec.type === "switch") return {
-            label: `${title} · ${t(value ? "on" : "off")}`,
+            label: `${title} · ${t(value ? "on" : "off")}`, icon,
             run: origin => {
                 this.rt.setSetting(key, !value);
                 if (origin?.current()) origin.refresh();
             }
         };
         return {
-            label: `${title} · ${spec.options.find(item => item.value === value)?.label}`,
+            label: `${title} · ${spec.options.find(item => item.value === value)?.label}`, icon,
             run: origin => this.choose(spec.options.map(item => ({
-                label: item.label, run: () => this.rt.setSetting(key, item.value)
+                label: mark(item.label, item.value === value), run: () => this.rt.setSetting(key, item.value)
             })), undefined, origin)
         };
     }
@@ -329,7 +387,7 @@ export class Controls {
         const { t, overridesReady, guilds } = this.rt;
         const channel = overridesReady && requestedChannel;
         const summary = this.summary(channel || undefined);
-        const lines = [summary.title, summary.text];
+        const blocks = [block(summary.title, summary.text)];
         const options: Option[] = [];
         if (channel) {
             options.push(
@@ -340,7 +398,7 @@ export class Controls {
                 this.korean(channel)
             );
             if (!guilds.has(channel) || guilds.get(channel)) options.push({
-                label: t("serverSettings"), run: async origin => {
+                label: t("serverSettings"), icon: icons.settings, run: async origin => {
                     if (!guilds.has(channel)) await this.rt.resolveGuild(channel);
                     if (!origin?.current()) return;
                     const guild = guilds.get(channel);
@@ -353,37 +411,43 @@ export class Controls {
             });
             options.push(this.ignore("channel", channel), this.resetOption("channel", channel));
         } else {
-            lines.push(t(overridesReady ? "channelHint" : this.rt.account ? "storageError" : "noAccount"));
+            blocks.push(block(t("general"), t(overridesReady ? "channelHint" : this.rt.account ? "storageError" : "noAccount")));
             if (!overridesReady) options.push({
-                label: t("loadChannelSettings"), run: async origin => {
+                label: t("loadChannelSettings"), icon: icons.refresh, run: async origin => {
                     if (!this.rt.account) await this.rt.ensureAccount();
                     if (origin?.current() && this.rt.ensureOverrides()) origin.refresh();
                 }
             });
-            options.push(this.settingOption("incoming"), this.settingOption("outgoing"));
+            options.push(this.settingOption("incoming", icons.receive), this.settingOption("outgoing", icons.send));
         }
-        lines.push("", t("cache"), this.cacheSummary());
-        options.push({ label: t("allSettings"), run: () => this.settingsSheet() },
+        blocks.push(block(t("cacheStats"), this.cacheSummary()));
+        options.push({ label: t("allSettings"), icon: icons.settings, run: () => this.settingsSheet() },
             this.mobileTool("connection"), this.mobileTool("cache"), this.mobileTool("ignoreList"));
-        this.mobileSheet(t("status"), lines.join("\n"), options, () => this.quickSheet(this.rt.active),
+        this.mobileSheet(t("status"), blocks.join("\n\n"), options, () => this.quickSheet(this.rt.active),
             channel ? this.rt.channelEpoch : undefined);
+        if (channel) this.loadNames(channel);
     }
     private settingsSheet() {
         const { t, config, controls } = this.rt;
         const summary = this.summary();
-        const options = (Object.keys(controls) as SettingKey[]).map(key => this.settingOption(key));
+        const options = settingGroups.flatMap(({ keys, icon }) =>
+            keys.filter(key => controls[key]).map(key => this.settingOption(key, icon)));
         options.push(this.mobileTool("connection"));
         if (config.service.startsWith("deepl")) options.push(this.mobileTool("usage"));
         options.push(this.mobileTool("ignoreList"), this.mobileTool("cache"), this.mobileTool("export"),
-            { label: t("backToQuick"), run: () => this.quick(this.rt.active) });
-        const text = [summary.title, summary.text, "", t("limits"), this.settingsDetails(), t("editLimits"),
-            "", t("cache"), this.cacheSummary()].join("\n");
+            { label: t("backToQuick"), icon: icons.settings, run: () => this.quick(this.rt.active) });
+        const text = [block(summary.title, summary.text), block(t("limits"), `${this.settingsDetails()}\n\n${t("editLimits")}`),
+            block(t("cacheStats"), this.cacheSummary())].join("\n\n");
         this.mobileSheet(t("allSettings"), text, options, () => this.settingsSheet());
     }
     private settingsDetails() {
         const { t, config } = this.rt;
         return [
             ...(["deepKey", "azureKey"] as const).map(key => `${t(key)}: ${t(config[key] ? "configured" : "notConfigured")}`),
+            ...(config.service === "azure" ? [
+                `${t("region")}: ${redact(config.region.trim(), config) || t("notConfigured")}`,
+                `${t("endpointLabel")}: ${redact(config.endpoint.trim() || azureDefault, config)}`
+            ] : []),
             ...(["maxChars", "maxLines", "collapseAt", "concurrency", "maxEntries", "ttlDays"] as const)
                 .map(key => `${t(key)}: ${config[key]}`)
         ].join("\n");
@@ -406,18 +470,20 @@ export class Controls {
         const button = ({ run, ...spec }: Option): Phoenix.PageButton => ({ ...spec, onPress: () => change(run) });
         const sections: Phoenix.PageSection[] = [this.summary(channel)];
         const directions = ["incoming", "outgoing"] as const;
-        if (!channel) sections.push({
-            type: rich ? "notice" : "text", title: t("general"),
-            text: t(overridesReady ? "channelHint" : this.rt.account ? "storageError" : "noAccount")
-        });
+        if (!channel) {
+            const failed = !overridesReady && !!this.rt.account;
+            const notice = { title: t("general"), text: t(overridesReady ? "channelHint" : failed ? "storageError" : "noAccount") };
+            sections.push(rich ? { type: "notice", ...notice, ...(failed && { variant: "danger" }) } : { type: "text", ...notice });
+        }
         if (!overridesReady) sections.push({ type: "buttons", buttons: [{
-            label: t("loadChannelSettings"), onPress: () => {
+            label: t("loadChannelSettings"), primary: true, onPress: () => {
                 if (!current()) return;
                 if (!this.rt.account) void this.rt.ensureAccount();
                 if (this.rt.ensureOverrides()) origin.refresh();
             }
         }] });
         if (channel) {
+            sections.push({ type: "text", title: t("channelSettings"), text: "" });
             const prefs = this.rt.preferences(channel);
             const buttons: Phoenix.PageButton[] = [];
             for (const key of directions) {
@@ -428,8 +494,20 @@ export class Controls {
                     onToggle: value => change(() => this.rt.set("channel", channel, { [key]: value }))
                 });
             }
-            if (!rich) sections.push({ type: "buttons", buttons });
+            if (rich) sections.push(...this.channelTargets(channel, change));
+            else sections.push({ type: "buttons", buttons });
+            const shot = button(this.shot(channel));
+            sections.push({ type: "buttons", buttons: [
+                rich ? { ...shot, primary: true, size: "medium" } :
+                    { ...shot, label: t("oncePanel"), primary: this.rt.once.has(channel) },
+                { label: t("languages"), icon, onPress: () => { if (current()) void this.languages("channel", channel, origin); } },
+                button(this.korean(channel))
+            ] });
+            sections.push({ type: "buttons", align: "spread", buttons: [
+                button(this.resetOption("channel", channel)), button(this.ignore("channel", channel))
+            ] });
         }
+        sections.push({ type: "text", title: t("globalSettings"), text: "" });
         const globals: Phoenix.PageButton[] = [];
         const globalSwitch = (key: Direction | "preview", title: string) => {
             const onToggle = (value: boolean) => change(() => this.rt.setSetting(key, value));
@@ -443,31 +521,19 @@ export class Controls {
         const clear = { label: t("clear"), onPress: () => { if (current()) void this.open("cache", origin); } };
         const ignoreList = { label: t("ignoreList"), onPress: () => { if (current()) void this.open("ignoreList"); } };
         const connection = { label: t("connection"), onPress: () => { if (current()) void this.open("connection"); } };
-        if (channel) {
-            if (rich) sections.push(...this.channelTargets(channel, change));
-            const shot = button(this.shot(channel));
-            sections.push({ type: "buttons", buttons: [
-                rich ? { ...shot, primary: true, size: "medium" } :
-                    { ...shot, label: t("oncePanel"), primary: this.rt.once.has(channel) },
-                button(this.korean(channel)),
-                { label: t("languages"), icon, onPress: () => { if (current()) void this.languages("channel", channel, origin); } }
-            ] });
-            sections.push({ type: "buttons", align: "spread", buttons: [
-                button(this.resetOption("channel", channel)), ignoreList, button(this.ignore("channel", channel))
-            ] });
-        }
         const allSettings = { label: t("allSettings"), onPress: () => { if (current()) this.settingsPage(); } };
         sections.push(
-            { type: "code", title: t("cache"), text: this.cacheSummary() },
-            { type: "buttons", buttons: [
+            { type: "code", title: t("cacheStats"), text: this.cacheSummary() },
+            { type: "buttons", title: t("tools"), buttons: [
                 allSettings,
                 ...(guild ? [{ label: t("serverSettings"), onPress: () => { if (current()) void this.choose(this.scopeOptions("guild", guild), undefined, origin); } }] : []),
-                ...(channel ? [] : [ignoreList]), connection, clear
-            ] }
+            ] },
+            { type: "buttons", align: "spread", buttons: [ignoreList, connection, clear] }
         );
         this.page?.close();
         const page = this.page = phoenix.ui.openPage({ title: t("status"), sections });
         this.awaitingAccount = !this.rt.account;
+        if (channel) this.loadNames(channel);
         if (channel && !guilds.has(channel)) {
             void this.rt.resolveGuild(channel).then(resolved => {
                 if (resolved && guilds.get(channel) && this.rt.valid(generation) && current() && !origin.pending &&
@@ -480,8 +546,9 @@ export class Controls {
         const rich = this.richPage;
         const current = () => this.page === page;
         const sections: Phoenix.PageSection[] = [];
-        const group = (heading: string, keys: SettingKey[], text = "") => {
-            sections.push({ type: "text", title: heading, text });
+        for (const { title: heading, hint, keys } of settingGroups) {
+            if (rich && heading === "general") sections.push({ type: "notice", title: t(heading), text: t("privacy") });
+            else sections.push({ type: "text", title: t(heading), text: !rich && hint ? t(hint) : "" });
             for (const key of keys) {
                 const spec = controls[key];
                 if (!spec) continue;
@@ -502,30 +569,25 @@ export class Controls {
                         label: `${title} · ${options.find(item => item.value === value)?.label}`,
                         onPress: () => {
                             if (current()) void this.choose(options.map(item => ({
-                                label: item.label, run: () => change(item.value)
+                                label: mark(item.label, item.value === value), run: () => change(item.value)
                             })), current);
                         }
                     }] });
                     else sections.push({ type: "select", title, description, value: String(value), options, onChange: change });
                 }
             }
-        };
-        group(t("general"), ["locale", "service", "fallback", "confidence", "showAdvanced"], t("privacy"));
-        group(t("receive"), ["incoming", "inFrom", "inTo"]);
-        group(t("sendLabel"), ["outgoing", "outFrom", "outTo", "preview", "mobileMode", "shortcuts"]);
-        group(t("appearance"), ["replaceMessageContent", "showOriginal", "display", "simpleMode"]);
-        group(t("filters"), ["skipCode", "skipBots", "skipOwn", "skipSame", "skipTranslated", "showFailureReasons"]);
+        }
         const tool = (panel: Panel): Phoenix.PageButton => ({
             label: t(panel === "cache" ? "clear" : panel),
             onPress: () => { if (current()) void this.open(panel, { current, refresh: () => this.settingsPage(), pending: 0 }); }
         });
         sections.push(
-            { type: "buttons", buttons: [tool("connection"), ...(config.service.startsWith("deepl") ? [tool("usage")] : [])] },
-            { type: "buttons", buttons: [tool("ignoreList"), tool("cache"), tool("export")] },
-            { type: "code", title: t("cache"), text: this.cacheSummary() },
+            { type: "buttons", title: t("tools"), buttons: [{ ...tool("connection"), primary: true }, ...(config.service.startsWith("deepl") ? [tool("usage")] : [])] },
+            { type: "buttons", align: "spread", buttons: [tool("ignoreList"), tool("export"), tool("cache")] },
+            { type: "code", title: t("cacheStats"), text: this.cacheSummary() },
             { type: "text", title: t("limits"), text: this.settingsDetails() },
             { type: "text", text: t("editLimits") },
-            { type: "buttons", buttons: [{ label: t("backToQuick"), onPress: () => { if (current()) void this.open("status"); } }] }
+            { type: "buttons", buttons: [{ label: t("backToQuick"), primary: true, onPress: () => { if (current()) void this.open("status"); } }] }
         );
         this.page?.close();
         const page = this.page = phoenix.ui.openPage({ title: t("allSettings"), sections });
@@ -607,12 +669,12 @@ export class Controls {
         }
         if (panel === "usage" || panel === "connection") {
             try {
-                const message = await this.rt.queue.request(null, "interactive", active => panel === "usage" ?
+                const message = await this.rt.queue.request(null, "interactive", (active, context) => panel === "usage" ?
                     usage(http, config).then(data => this.usageSummary(data)) :
                     translate(http, {
                         service: config.service, deepKey: config.deepKey, azureKey: config.azureKey,
                         endpoint: config.endpoint, region: config.region, fallback: false
-                    }, "Hello", "en", "ko", active).then(() => t("connected"))).promise;
+                    }, "Hello", "en", "ko", active, context).then(() => t("connected"))).promise;
                 if (!this.rt.valid(generation) || (this.rt.mobile && origin && !origin.current())) return;
                 if (panel === "connection") return phoenix.ui.toast(message);
                 let choice: number;

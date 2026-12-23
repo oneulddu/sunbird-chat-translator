@@ -1,3 +1,4 @@
+import { languageName } from "../core/languages.ts";
 import { eligible, prepare } from "../core/text.ts";
 import { channelOf, messagesFilter, type Runtime } from "./runtime.ts";
 import type { Controls } from "./controls.ts";
@@ -131,13 +132,15 @@ export function outgoing(rt: Runtime, controls: Controls) {
         async function attempt(retry: boolean): Promise<Phoenix.RequestHookResult> {
             if (!current()) return false;
             const { outFrom, outTo } = rt.preferences(channel);
+            const comparison = (outcome: string) =>
+                `${languageName(outFrom, rt.locale)} → ${languageName(outTo, rt.locale)}\n${outcome}\n\n${t("original")}\n${content}`;
             let text: string;
             try {
                 text = (await rt.request(channel, content, masked, outFrom, outTo, true, retry).promise).text;
             } catch (error) {
                 if (!current()) return false;
                 const action = await choice(phoenix.ui.showSheet({
-                    title: t("failed"), text: rt.error(error),
+                    title: t("failed"), text: comparison(rt.error(error)), monospace: false,
                     options: [t("retry"), t("originalSend"), t("copyOriginal"), t("cancel")]
                 }));
                 if (!current()) return false;
@@ -150,8 +153,8 @@ export function outgoing(rt: Runtime, controls: Controls) {
             if (repost || rt.config.preview) {
                 const options = [t("translatedSend"), t("originalSend"), t("copyTranslation"), t("cancel")];
                 const action = await choice(repost ?
-                    phoenix.ui.showSheet({ title: t("previewTitle"), text, options }) :
-                    phoenix.ui.choose({ title: t("previewTitle"), message: text, options: options.slice(0, 3) }));
+                    phoenix.ui.showSheet({ title: t("previewTitle"), text: comparison(text), monospace: false, options }) :
+                    phoenix.ui.choose({ title: t("previewTitle"), message: comparison(text), options: options.slice(0, 3) }));
                 if (!current()) return false;
                 if (action === 1) text = content;
                 else if (action === 2) { phoenix.ui.copy(text); return false; }

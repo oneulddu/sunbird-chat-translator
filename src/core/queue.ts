@@ -63,9 +63,15 @@ export class Scheduler {
 
 type Priority = "interactive" | "background";
 export interface Ticket<T> { promise: Promise<T>; cancel(): void }
+export interface RequestContext {
+    deadline: number;
+    delay(ms: number): Promise<void>;
+    wait<T>(promise: Promise<T>): Promise<T>;
+}
 interface Job<T> {
     key: string | symbol;
-    work: (active: () => boolean) => Promise<T>;
+    work: (active: () => boolean, context: RequestContext) => Promise<T>;
+    interrupt?: Cancel;
     subscribers: Set<{ resolve(value: T): void; reject(error: Error): void }>;
     stopTimer: Cancel;
 }
@@ -73,7 +79,7 @@ export class Queue<T, Unique = never> {
     private scheduler: Scheduler;
     private jobs = new Map<string | symbol, Job<T | Unique>>();
     private waiting = { interactive: new Set<Job<T | Unique>>(), background: new Set<Job<T | Unique>>() };
-    private running = 0;
+    private running = new Set<Job<T | Unique>>();
     private disposed = false;
     private options;
 
@@ -128,6 +134,8 @@ export class Queue<T, Unique = never> {
         this.waiting.interactive.delete(job);
         this.waiting.background.delete(job);
         job.subscribers.clear();
+        job.interrupt?.();
+        if (this.running.delete(job)) this.pump();
     }
 
     private fail(job: Job<T | Unique>, reason: string) {
@@ -136,12 +144,12 @@ export class Queue<T, Unique = never> {
     }
 
     private pump() {
-        while (this.running < this.options.concurrency) {
+        while (this.running.size < this.options.concurrency) {
             const lane = this.waiting.interactive.size ? this.waiting.interactive : this.waiting.background;
             const job = lane.values().next().value;
             if (!job) break;
             lane.delete(job);
-            this.running++;
+            this.running.add(job);
             job.stopTimer();
             job.stopTimer = this.scheduler.after(this.options.requestMs, () => this.fail(job, "timeout"));
             void this.run(job);
@@ -150,20 +158,37 @@ export class Queue<T, Unique = never> {
 
     private async run(job: Job<T | Unique>) {
         const active = () => this.jobs.get(job.key) === job;
+        function wait<R>(promise: Promise<R>, stop?: Cancel) {
+            return new Promise<R>((resolve, reject) => {
+                job.interrupt = () => {
+                    stop?.();
+                    reject(new Error("cancelled"));
+                };
+                promise.then(resolve, reject);
+                if (!active()) job.interrupt();
+            }).finally(() => { job.interrupt = undefined; });
+        }
         try {
-            const value = await job.work(active);
+            const value = await job.work(active, {
+                deadline: Date.now() + this.options.requestMs,
+                wait,
+                delay: ms => {
+                    let stop: Cancel;
+                    const timer = new Promise<void>(resolve => { stop = this.scheduler.after(ms, resolve); });
+                    return wait(timer, stop!);
+                }
+            });
             for (const sub of job.subscribers) sub.resolve(value);
         } catch (error) {
             for (const sub of job.subscribers) sub.reject(error instanceof Error ? error : new Error("network"));
         } finally {
             if (active()) this.remove(job);
-            // A timed-out fetch still occupies a physical slot until it settles.
-            this.running--;
-            this.pump();
         }
     }
 
     invalidate() {
+        this.waiting.interactive.clear();
+        this.waiting.background.clear();
         for (const job of this.jobs.values()) this.fail(job, "cancelled");
     }
 

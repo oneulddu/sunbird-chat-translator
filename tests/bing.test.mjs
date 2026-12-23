@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { translate } from "../src/core/providers.ts";
 import { prepare } from "../src/core/text.ts";
 import { failure } from "../src/core/i18n.ts";
+import { start, drain } from "./mock.mjs";
 
 const page = "https://www.bing.com/translator";
 const agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
@@ -88,21 +89,96 @@ test("long messages preserve Discord placeholders, Unicode, whitespace and line 
     assert.equal(masked.restore(result.text), input.replace("\r\nend", "\n끝"));
 });
 
-test("a late bootstrap cannot replace a newer working session", async () => {
-    const earlier = Promise.withResolvers();
-    let pages = 0;
-    const keys = [];
-    const http = async (url, init) => {
-        if (url === page) return ++pages === 1 ? earlier.promise : bootstrap(html(`[${pages},"fixture"]`));
-        keys.push(new URLSearchParams(init.body).get("key"));
-        return success();
+test("cold and expired Bing sessions share one bootstrap then fill configured slots immediately", async () => {
+    const h = await start("macos", { service: "bing", concurrency: 2 });
+    h.view("10");
+    for (const base of [0, 3]) {
+        const pageGate = Promise.withResolvers(), postGate = Promise.withResolvers();
+        const methods = [];
+        h.api.fetch = async (url, init) => {
+            methods.push(init.method);
+            return url === page ? pageGate.promise : postGate.promise;
+        };
+        for (let i = base; i < base + 3; i++) h.hooks.messageCreate(h.message(String(i), `Hello ${i}`));
+        assert.deepEqual(methods, ["GET"]);
+        pageGate.resolve(bootstrap(html('[1,"fixture",60000]')));
+        await drain();
+        assert.deepEqual(methods, ["GET", "POST", "POST"]);
+        postGate.resolve(success());
+        await drain();
+        assert.deepEqual(methods, ["GET", "POST", "POST", "POST"]);
+        h.time.advance(30000);
+        await drain();
+    }
+    h.hooks.unload();
+});
+
+for (const mode of ["cancel", "invalidate", "timeout", "failure"]) {
+    test(`Bing bootstrap ${mode} releases waiters and ignores stale responses`, async () => {
+        const h = await start("macos", { service: "bing", concurrency: 2 });
+        const held = Promise.withResolvers();
+        let pages = 0;
+        const keys = [];
+        h.api.fetch = async (url, init) => {
+            if (url === page) return ++pages === 1 ? held.promise : bootstrap(html('[2,"fresh"]'));
+            keys.push(new URLSearchParams(init.body).get("key"));
+            return success();
+        };
+        h.view("10");
+        h.hooks.messageCreate(h.message("1", "Hello"));
+        h.time.advance(4000);
+        h.hooks.messageCreate(h.message("2", "Goodbye"));
+        assert.equal(pages, 1);
+        if (mode === "cancel") h.hooks.messageDelete({ id: "1" });
+        if (mode === "timeout") h.time.advance(11000);
+        if (mode === "failure") held.resolve({ ok: false, status: 429 });
+        if (mode === "invalidate") {
+            h.hooks.switch("300");
+            h.view("10");
+            h.hooks.messageCreate(h.message("3", "Another"));
+        }
+        await drain();
+        assert.equal(pages, 2);
+        held.resolve(bootstrap(html('[1,"stale"]')));
+        await drain();
+        h.hooks.messageCreate(h.message("4", "Later"));
+        await drain();
+        assert.deepEqual(keys, ["2", "2"]);
+        h.hooks.unload();
+    });
+}
+
+test("Bing shares one rate retry across all chunks of a translation", async () => {
+    let posts = 0;
+    const http = async url => {
+        if (url === page) return bootstrap(html());
+        return ++posts === 2 ? success() : { ok: false, status: 429 };
     };
-    const slow = run(http, "slow");
-    await run(http, "fast");
-    earlier.resolve(bootstrap(html('[1,"fixture"]')));
-    await slow;
-    await run(http, "later");
-    assert.deepEqual(keys, ["2", "2", "2"]);
+    const context = { deadline: Date.now() + 15000, wait: promise => promise, delay: async () => {} };
+    await assert.rejects(translate(http, { service: "bing" }, "a".repeat(2801), "auto", "ko", undefined, context),
+        { message: "rate" });
+    assert.equal(posts, 3);
+});
+
+test("Bing retries a translation once after Retry-After without bootstrapping again", async () => {
+    const h = await start("macos", { service: "bing" });
+    const methods = [];
+    h.api.fetch = async (url, init) => {
+        methods.push(init.method);
+        if (url === page) return bootstrap(html());
+        return methods.length === 2 ? { ok: false, status: 429, headers: { "ReTrY-AftEr": "2" } } : success();
+    };
+    h.view("10");
+    h.hooks.messageCreate(h.message("1", "Hello"));
+    await drain();
+    h.time.advance(1999);
+    await drain();
+    assert.deepEqual(methods, ["GET", "POST"]);
+    h.time.advance(1);
+    await drain();
+    assert.deepEqual(methods, ["GET", "POST", "POST"]);
+    assert.match(h.render("1").text, /안녕/);
+    h.hooks.unload();
 });
 
 test("a cancelled bootstrap does not block an overlapping caller or invalidate its session", async () => {

@@ -444,7 +444,7 @@ test("desktop global switches refresh inherited channel settings and clear stale
     toggle("전체 수신 자동 번역").onToggle(false);
     assert.equal(h.values.incoming, false);
     assert.equal(h.render("1"), undefined);
-    assert.ok(h.draws.some(update => update?.label?.endsWith(" · 꺼짐") && update.tint === null));
+    assert.ok(h.draws.some(update => update?.label?.endsWith(" · 꺼짐") && update.tint === 0xff38bdf8));
     assert.equal(toggle("이 채널 수신 자동 번역").value, false);
     assert.equal(toggle("이 채널 발신 자동 번역").value, true);
     toggle("전체 발신 자동 번역").onToggle(false);
@@ -669,8 +669,10 @@ test("iOS Ignore list resolves names and allows removing one or clearing the res
     h.hooks.unload();
 });
 
-test("iOS unchanged buttons survive view changes; only the affected button redraws", async () => {
+test("iOS buttons share all five tints without redrawing unchanged views", async () => {
     const h = await start("ios");
+    const tints = () => h.draws.filter(item => item?.label).map(item => item.tint);
+    assert.deepEqual(tints(), [0xffa855f7, 0xffa855f7]);
     h.draws.length = 0;
     h.view("10");
     h.view("20");
@@ -681,10 +683,18 @@ test("iOS unchanged buttons survive view changes; only the affected button redra
     const tap = mobileMenu(h);
     h.hooks.schema.status.onPress();
     await tap("Auto-translate incoming in this channel · On");
-    assert.deepEqual(buttons().map(item => item.tint), [null]);
+    assert.deepEqual(tints(), [0xff38bdf8, 0xff38bdf8]);
     h.draws.length = 0;
     await tap("Auto-translate outgoing in this channel · On");
-    assert.deepEqual(buttons().map(item => item.label), ["Translator options…"]);
+    assert.deepEqual(tints(), [null, null]);
+    h.draws.length = 0;
+    await tap("Auto-translate incoming in this channel · Off");
+    assert.deepEqual(tints(), [0xff23a559, 0xff23a559]);
+    await tap("Auto-translate outgoing in this channel · Off");
+    h.draws.length = 0;
+    await tap("Translate next (1×) · Off");
+    assert.deepEqual(tints(), [0xfff0b232, 0xfff0b232]);
+    assert.equal(buttons()[1].label, "Translator options… · 1×");
     h.hooks.unload();
 });
 
@@ -743,7 +753,7 @@ test("iOS retries unread overrides before exposing saved channel settings", asyn
     await tap("채널 설정 불러오기");
     assert.ok(labels(h).includes("서버 설정"));
     assert.ok(labels(h).includes("이 채널 발신 자동 번역 · 꺼짐"));
-    assert.deepEqual(h.draws.filter(item => item?.label), [{ label: "번역 설정…", tint: null }]);
+    assert.deepEqual(h.draws.filter(item => item?.label).map(item => item.tint), [0xff23a559, 0xff23a559]);
     h.hooks.unload();
 });
 
@@ -1003,7 +1013,7 @@ test("stored DeepL dialects survive plugin startup with validated option lists",
     h.hooks.unload();
 });
 
-test("connection and usage checks queue separately behind timed-out but physically running translations", async () => {
+test("connection and usage checks proceed after a timeout before the old fetch settles", async () => {
     const h = await start("macos", { service: "deepl", deepKey: "fixture", concurrency: 1 });
     const gate = Promise.withResolvers();
     const calls = [];
@@ -1027,11 +1037,10 @@ test("connection and usage checks queue separately behind timed-out but physical
     h.hooks.schema.usage.onPress();
     h.hooks.schema.usage.onPress();
     await drain();
-    assert.deepEqual(calls, ["translate"]);
+    assert.deepEqual(calls, ["translate", "translate", "translate", "usage", "usage"]);
     gate.resolve();
     await drain();
-    assert.equal(peak, 1);
-    assert.deepEqual(calls, ["translate", "translate", "usage", "usage", "translate"]);
+    assert.equal(peak, 2);
     assert.deepEqual(h.notices, ["Connection successful"]);
     assert.deepEqual(h.sheets.map(item => item.text), [
         "Characters used: 2 / 10 (20.0%)\nRemaining: 8", "Characters used: 2 / 10 (20.0%)\nRemaining: 8"
@@ -1092,3 +1101,229 @@ for (const [index, scope] of ["channel", "language", "expired", "account", "all"
         h.hooks.unload();
     });
 }
+
+function named(h) {
+    h.channels.set("10", "11");
+    h.channelNames.set("10", { name: "lounge" });
+    h.guilds.set("11", { name: "Server Eleven" });
+}
+const summary = h => h.hooks.page.sections[0].text;
+
+const known = h => h.hooks.guildCreate({ id: "11", channels: [{ id: "10" }, { id: "20" }] });
+const openQuick = (h, channelId = "10") => h.hooks.composer.onPress({ channelId });
+function countPages(h) {
+    const { openPage } = h.api.ui;
+    let count = 0;
+    h.api.ui.openPage = page => { count++; return openPage(page); };
+    return () => count;
+}
+
+for (const richPage of [true, false]) test(`desktop ${richPage ? "rich" : "fallback"} status opens immediately and shows resolved names when redrawn`, async () => {
+    const h = await start("macos", {}, { richPage });
+    named(h);
+    known(h);
+    openQuick(h);
+    assert.match(summary(h), /^Channel: 10\nServer: 11\nIncoming:/);
+    await drain();
+    openQuick(h);
+    assert.match(summary(h), /^Channel: #lounge\nServer: Server Eleven\nIncoming:/);
+    h.hooks.unload();
+});
+
+test("desktop names keep a known server ID when its name is unavailable", async () => {
+    const h = await start();
+    named(h);
+    known(h);
+    h.guilds.clear();
+    openQuick(h);
+    await drain();
+    openQuick(h);
+    assert.match(summary(h), /^Channel: #lounge\nServer: 11\n/);
+    h.hooks.unload();
+});
+
+test("channel navigation and guild discovery never query names; Quick settings caches them", async () => {
+    const h = mock("macos");
+    h.disk.set("ct:overrides:100", { "guild:11": { outgoing: true } });
+    launch(h);
+    await drain();
+    named(h);
+    h.view("10");
+    h.view("20");
+    h.hooks.guildCreate({ id: "11", channels: [{ id: "20" }] });
+    h.view("10");
+    await drain();
+    assert.deepEqual(h.queries, []);
+    await h.send({ content: "Hello" });
+    assert.deepEqual(h.queries.map(([query]) => query), ["SELECT k FROM channels WHERE k LIKE ? LIMIT 1"]);
+    h.queries.length = 0;
+    openQuick(h);
+    await drain();
+    assert.deepEqual(h.queries.map(([query, id]) => [/FROM (\w+)/.exec(query)[1], id]), [["channels", "10"], ["guilds", "11"]]);
+    h.queries.length = 0;
+    h.view("20");
+    h.view("10");
+    openQuick(h);
+    await drain();
+    assert.match(summary(h), /^Channel: #lounge\nServer: Server Eleven\n/);
+    assert.deepEqual(h.queries, []);
+    h.hooks.unload();
+});
+
+test("a deferred name from the previous account cannot replace the next account's name", async () => {
+    const h = await start();
+    const sql = h.api.stores.sql, late = Promise.withResolvers();
+    h.api.stores.sql = () => late.promise;
+    known(h);
+    openQuick(h);
+    await drain();
+    h.api.stores.sql = sql;
+    h.hooks.switch("300");
+    await drain();
+    known(h);
+    h.channelNames.set("10", { name: "beta" });
+    openQuick(h);
+    await drain();
+    late.resolve([{ v: JSON.stringify({ name: "alpha" }) }]);
+    await drain();
+    openQuick(h);
+    assert.match(summary(h), /^Channel: #beta\nServer: 11\n/);
+    h.hooks.switch("100");
+    await drain();
+    openQuick(h);
+    assert.match(summary(h), /^Channel: 10\n/);
+    h.hooks.unload();
+});
+
+test("late names never reopen Quick settings after native Back", async () => {
+    const h = await start();
+    const late = Promise.withResolvers();
+    h.api.stores.sql = () => late.promise;
+    known(h);
+    const pages = countPages(h);
+    openQuick(h);
+    await drain();
+    assert.equal(pages(), 1);
+    // Native Back dismisses the page without notifying the plugin.
+    late.resolve([{ v: JSON.stringify({ name: "lounge" }) }]);
+    await drain();
+    assert.equal(pages(), 1);
+    openQuick(h);
+    assert.match(summary(h), /^Channel: #lounge\n/);
+    h.hooks.unload();
+});
+
+test("iOS quick settings separates sections and shows cached names without reopening", async () => {
+    const h = await start("ios");
+    named(h);
+    known(h);
+    openQuick(h);
+    assert.match(h.sheets[0].text, /Channel: 10\nServer: 11\n/);
+    await drain();
+    assert.equal(h.sheets.length, 1);
+    const tap = mobileMenu(h);
+    openQuick(h);
+    assert.equal(h.sheets[1].text, "── Google Translate ──\nChannel: #lounge\nServer: Server Eleven\n" +
+        "Incoming: On · Detect language → Korean\nOutgoing: On · Detect language → English\n\n" +
+        "── Cache status ──\nEntries: 0 · Expired: 0\nHits: 0 · Misses: 0");
+    assert.ok(h.sheets[1].options.every(item => item.icon));
+    await tap("All settings");
+    assert.ok(h.sheets[2].options.every(item => item.icon));
+    h.hooks.unload();
+});
+
+test("language pickers mark the effective channel and server choice", async () => {
+    const h = await start("ios", { service: "deepl", outTo: "EN-GB" });
+    h.hooks.guildCreate({ id: "11", channels: [{ id: "10" }] });
+    const tap = mobileMenu(h);
+    const marked = () => labels(h).filter(label => label.startsWith("✓"));
+    h.hooks.composer.onPress({ channelId: "10" });
+    await tap("Change channel languages…");
+    await tap("Received · source · Detect language");
+    assert.equal(labels(h)[0], "Use defaults");
+    assert.deepEqual(marked(), ["✓ Detect language"]);
+    await tap("Use defaults");
+    await tap("Server settings");
+    await tap("Change server languages…");
+    await tap("Outgoing language · English (UK)");
+    assert.deepEqual(marked(), ["✓ English (UK)"]);
+    await tap("Japanese");
+    assert.deepEqual(h.disk.get("ct:overrides:100"), { "guild:11": { outTo: "JA" } });
+    h.hooks.unload();
+});
+
+test("setting pickers mark the current value on mobile and fallback desktop", async () => {
+    const marked = h => labels(h).filter(label => label.startsWith("✓"));
+    const phone = await start("ios");
+    const tap = mobileMenu(phone);
+    phone.hooks.schema.status.onPress();
+    await tap("All settings");
+    await tap("Translation service · Google Translate");
+    assert.deepEqual(marked(phone), ["✓ Google Translate"]);
+    await tap("Bing Translator");
+    await tap("Translation service · Bing Translator");
+    assert.deepEqual(marked(phone), ["✓ Bing Translator"]);
+    phone.hooks.unload();
+
+    const mac = await start("macos", { display: "dual" }, { richPage: false });
+    mac.hooks.schema.status.onPress();
+    button(mac, "All settings").onPress();
+    button(mac, "Display mode · Original and translation").onPress();
+    assert.deepEqual(marked(mac), ["✓ Original and translation"]);
+    mac.hooks.unload();
+});
+
+test("Azure details show region and endpoint without leaking a misplaced key", async () => {
+    const h = await start("macos", { locale: "ko", service: "azure", azureKey: "fixture" });
+    const details = () => {
+        h.hooks.schema.status.onPress();
+        button(h, "전체 설정").onPress();
+        return row(h, "API 키 및 제한").text;
+    };
+    assert.match(details(), /Azure 구독 키: 설정됨\nAzure 지역: 미설정\nAzure 엔드포인트 \(HTTPS\): https:\/\/api\.cognitive\.microsofttranslator\.com\n/);
+    h.change("region", "koreacentral");
+    h.change("endpoint", "https://fixture.cognitiveservices.azure.com");
+    await drain();
+    assert.match(details(), /Azure 지역: koreacentral\n/);
+    assert.doesNotMatch(details(), /fixture/);
+    h.change("service", "google");
+    await drain();
+    assert.doesNotMatch(details(), /Azure 지역|엔드포인트/);
+    h.hooks.unload();
+
+    const phone = await start("ios", { service: "azure", region: "eastus" });
+    const tap = mobileMenu(phone);
+    phone.hooks.schema.status.onPress();
+    await tap("All settings");
+    assert.match(phone.sheets.at(-1).text, /── API keys and limits ──\nDeepL API key: Not configured\nAzure subscription key: Not configured\nAzure region: eastus\nAzure endpoint/);
+    phone.hooks.unload();
+});
+
+test("rich desktop pages separate channel, global and tool sections with clear emphasis", async () => {
+    const h = await start();
+    h.hooks.composer.onPress({ channelId: "10" });
+    const titles = () => h.hooks.page.sections.map(section => section.title).filter(Boolean);
+    assert.deepEqual(titles(), ["Google Translate", "This channel", "Auto-translate incoming in this channel",
+        "Auto-translate outgoing in this channel", "Incoming language", "Outgoing language", "Global settings",
+        "Global received auto-translate", "Global sent auto-translate", "Preview before sending", "Cache status", "Tools"]);
+    const danger = h.hooks.page.sections.find(section => section.buttons?.some(item => item.danger));
+    assert.equal(danger.align, "spread");
+    assert.ok(danger.buttons.every(item => item.danger));
+    button(h, "All settings").onPress();
+    assert.equal(row(h, "General").type, "notice");
+    assert.match(row(h, "General").text, /shared with the selected provider/);
+    assert.equal(button(h, "Test connection").primary, true);
+    assert.equal(button(h, "Back to quick settings").primary, true);
+    h.hooks.unload();
+});
+
+test("rich desktop flags unreadable storage and emphasizes reloading", async () => {
+    const h = mock("macos");
+    h.api.storage.get = () => { throw Error("unavailable"); };
+    launch(h);
+    await drain();
+    h.hooks.composer.onPress({ channelId: "10" });
+    assert.equal(row(h, "General").variant, "danger");
+    assert.equal(button(h, "Load channel settings").primary, true);
+    h.hooks.unload();
+});

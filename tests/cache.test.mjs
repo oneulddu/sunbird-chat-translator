@@ -19,6 +19,44 @@ function setup() {
     cache.configure("1", 2, 1);
     return { cache, time, disk, writes };
 }
+test("a transient read failure leaves the persisted cache untouched", () => {
+    const time = clock();
+    let warnings = 0, writes = 0;
+    const cache = new Cache({
+        get() { throw Error("unavailable"); },
+        set() { writes++; }, delete() { writes++; }
+    }, new Scheduler(time.sleep), time.now, () => warnings++);
+    cache.configure("1");
+    cache.put(id("new"), result, config);
+    cache.flush();
+    assert.equal(warnings, 1);
+    assert.equal(writes, 0);
+});
+test("malformed outer storage is reported once and scheduled for deletion", async () => {
+    const time = clock();
+    const disk = new Map([["ct:cache:1", null]]);
+    let warnings = 0;
+    const cache = new Cache(disk, new Scheduler(time.sleep), time.now, () => warnings++);
+    cache.configure("1");
+    cache.configure("1");
+    assert.equal(warnings, 1);
+    assert.equal(disk.size, 1);
+    time.advance(3000);
+    await Promise.resolve();
+    assert.equal(disk.size, 0);
+});
+test("malformed, duplicate and expired records are cleaned without losing valid neighbors", () => {
+    const { cache, disk, time } = setup();
+    time.advance(86400000);
+    const entry = { ...id("ok"), created: time.now(), result };
+    const last = { ...entry, ...id("last") };
+    disk.set("ct:cache:2", [null, { ...entry, result: { ...result, text: "older" } },
+        { ...entry, ...id("expired"), created: 0 }, entry, { ...entry, ...id("bad"), result: {} }, last]);
+    cache.configure("2", 10, 1);
+    cache.flush();
+    assert.deepEqual(disk.get("ct:cache:2"), [entry, last]);
+    assert.deepEqual(cache.get(id("ok")), result);
+});
 test("identity separates account, key, endpoint, service, language, channel and edits", () => {
     const keys = [
         id("a"), id("b"), id("a", "101"), id("a", "100", "ja"),

@@ -22,7 +22,7 @@ test("desktop preserves reply, attachments, flags, nonce and per-channel order",
 });
 test("desktop failure blocks original; explicit recovery resumes the native request", async () => {
     const h = await start();
-    h.api.fetch = async () => ({ status: 429, ok: false });
+    h.api.fetch = async () => ({ status: 503, ok: false });
     assert.equal(await h.send(payload), false);
     await drain();
     assert.deepEqual(h.posts, []);
@@ -37,7 +37,8 @@ test("desktop failure blocks original; explicit recovery resumes the native requ
 test("desktop preview cancellation and timeout drop messages", async () => {
     const h = await start("macos", { preview: true });
     assert.equal(await h.send(payload), false);
-    assert.equal(h.sheets[0].message, "안녕");
+    assert.equal(h.sheets[0].message, "Detect language → English\n안녕\n\nOriginal\nHello");
+    assert.deepEqual(h.sheets[0].options, ["Send translated", "Send original", "Copy translation"]);
     const gate = Promise.withResolvers();
     h.answers.push(gate.promise);
     const slow = h.send({ content: "Goodbye", nonce: "3" });
@@ -96,7 +97,7 @@ test("one-shot consumes one eligible message and command preview cannot post aft
     h.answers.push(gate.promise);
     h.hooks.command.execute("preview Goodbye", { channelId: "10" });
     await drain();
-    assert.equal(h.sheets.at(-1).text, "잘 가");
+    assert.equal(h.sheets.at(-1).text, "Detect language → English\n잘 가\n\nOriginal\nGoodbye");
     h.hooks.unload();
     gate.resolve(0);
     await drain();
@@ -129,7 +130,7 @@ test("desktop failure recovery holds the channel until explicit original or tran
         const success = h.api.fetch;
         h.api.fetch = async () => {
             h.api.fetch = success;
-            return { ok: false, status: 429 };
+            return { ok: false, status: 503 };
         };
         const next = { content: "Goodbye", nonce: "456" };
         const first = h.deliver(payload);
@@ -152,7 +153,7 @@ test("late desktop recovery cannot send an original after the request deadline",
     const h = await start();
     const decision = Promise.withResolvers();
     h.answers.push(decision.promise);
-    h.api.fetch = async () => ({ ok: false, status: 429 });
+    h.api.fetch = async () => ({ ok: false, status: 503 });
     const request = h.deliver(payload);
     await drain();
     h.time.advance(55000);
@@ -300,5 +301,34 @@ test("completed replay protection expires ten minutes after completion and reset
     h.hooks.switch("100");
     await drain();
     assert.deepEqual(await h.send(payload), { body: { ...payload, content: "안녕" } });
+    h.hooks.unload();
+});
+
+test("iOS preview compares the localized language pair, translation and original", async () => {
+    const h = await start("ios", { locale: "ko", outFrom: "en", outTo: "ja" });
+    h.answers.push(2);
+    h.send(payload);
+    await drain();
+    assert.deepEqual(h.sheets, [{
+        title: "번역 미리보기", text: "영어 → 일본어\n안녕\n\n원문\nHello", monospace: false,
+        options: ["번역문 전송", "원문 전송", "번역문 복사", "취소"]
+    }]);
+    assert.deepEqual(h.copies, ["안녕"]);
+    assert.deepEqual(h.posts, []);
+    h.hooks.unload();
+});
+
+for (const platform of ["macos", "ios"]) test(`${platform} failure shows the reason with the pair and original, then copies only the original`, async () => {
+    const h = await start(platform, { outTo: "ja" });
+    h.api.fetch = async () => ({ status: 503, ok: false });
+    h.answers.push(2);
+    await h.send(payload);
+    await drain();
+    assert.deepEqual(h.sheets, [{
+        title: "Translation failed", text: "Detect language → Japanese\nService unavailable\n\nOriginal\nHello", monospace: false,
+        options: ["Retry", "Send original", "Copy original", "Cancel"]
+    }]);
+    assert.deepEqual(h.copies, ["Hello"]);
+    assert.deepEqual(h.posts, []);
     h.hooks.unload();
 });

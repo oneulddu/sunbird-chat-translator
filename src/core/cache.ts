@@ -1,5 +1,5 @@
 import { azureEndpoint, redact, type Provider, type Translation } from "./providers.ts";
-import { normalize, googleCode, keyless } from "./languages.ts";
+import { normalize, googleCode, keyless, services } from "./languages.ts";
 import type { Scheduler } from "./queue.ts";
 
 // cyrb64 by bryc (public domain).
@@ -25,6 +25,15 @@ export function identity(provider: Provider, account: string, channel: string, f
 }
 type Identity = ReturnType<typeof identity>;
 type Entry = Identity & { created: number; result: Translation };
+function validEntry(entry: Entry) {
+    const result = entry?.result;
+    return typeof entry?.key === "string" && /^[0-9a-f]{16}$/.test(entry.key) &&
+        typeof entry.channel === "string" && typeof entry.language === "string" && !!entry.language &&
+        Number.isFinite(entry.created) && entry.created >= 0 &&
+        typeof result?.text === "string" && !!result.text.trim() && typeof result.detected === "string" &&
+        typeof result.service === "string" && Object.hasOwn(services, result.service) &&
+        (result.confidence === undefined || Number.isFinite(result.confidence));
+}
 interface Store {
     get<T>(key: string): T | undefined;
     set(key: string, value: unknown): void;
@@ -64,6 +73,9 @@ export class Cache {
 
     configure(account: string, max = 1500, days = 30) {
         const key = account ? namespace + account : "";
+        this.max = Math.min(5000, Math.max(0, Math.floor(max)));
+        this.ttl = Math.max(0, days) * dayMs;
+        let cleanup = false;
         if (this.key !== key) {
             this.flush();
             this.dirty = false;
@@ -72,26 +84,42 @@ export class Cache {
             this.hits = this.misses = 0;
             this.entries.clear();
             if (key) {
-                try {
-                    for (const entry of this.store.get<Entry[]>(key) ?? []) this.entries.set(entry.key, entry);
-                } catch (error) {
+                let stored;
+                try { stored = this.store.get<unknown>(key); }
+                catch (error) {
+                    this.key = "";
                     if (!this.onStorageError) throw error;
                     this.onStorageError();
+                    return;
+                }
+                if (Array.isArray(stored)) {
+                    for (const entry of stored) {
+                        if (!validEntry(entry) || this.expired(entry)) {
+                            cleanup = true;
+                            continue;
+                        }
+                        if (this.entries.delete(entry.key)) cleanup = true;
+                        this.entries.set(entry.key, entry);
+                    }
+                } else if (stored !== undefined) {
+                    this.onStorageError?.();
+                    cleanup = true;
                 }
             }
+        } else {
+            for (const entry of this.entries.values()) if (this.expired(entry)) {
+                this.entries.delete(entry.key);
+                cleanup = true;
+            }
         }
-        this.max = Math.min(5000, Math.max(0, Math.floor(max)));
-        this.ttl = Math.max(0, days) * dayMs;
-        if (this.trim()) this.changed();
+        while (this.entries.size > this.max) {
+            this.entries.delete(this.entries.keys().next().value!);
+            cleanup = true;
+        }
+        if (cleanup) this.changed();
     }
 
     private expired(entry: Entry) { return this.now() - entry.created >= this.ttl; }
-    private trim() {
-        const before = this.entries.size;
-        for (const entry of this.entries.values()) if (this.expired(entry)) this.entries.delete(entry.key);
-        while (this.entries.size > this.max) this.entries.delete(this.entries.keys().next().value!);
-        return before !== this.entries.size;
-    }
 
     get(id: Identity) {
         const entry = this.entries.get(id.key);

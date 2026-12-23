@@ -137,7 +137,7 @@ test("iOS READY switches the account and revokes earlier confirmation without UI
     h.answers.push(choice.promise);
     assert.equal(h.send({ content: "Hello", nonce: "1" }), false);
     await drain();
-    assert.equal(h.sheets[0].text, "안녕");
+    assert.match(h.sheets[0].text, /\n안녕\n/);
     h.hooks.ready({ user: { id: "200", locale: "ko-KR" } });
     choice.resolve(0);
     await drain();
@@ -284,7 +284,7 @@ test("throwing old-account flush never strands pending sends, jobs or dirty data
     h.answers.push(preview.promise);
     const first = h.deliver({ content: "Hello", nonce: "1" });
     await drain();
-    assert.equal(h.sheets[0].message, "안녕");
+    assert.match(h.sheets[0].message, /\n안녕\n/);
     const late = Promise.withResolvers();
     const original = h.api.fetch;
     h.api.fetch = () => late.promise;

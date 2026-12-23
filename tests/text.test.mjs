@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { prepare, eligible, acceptAuthor, displayable, resolve, ignored } from "../src/core/text.ts";
+import { prepare, mobileText, eligible, acceptAuthor, displayable, resolve, ignored } from "../src/core/text.ts";
 
 test("Discord markup, mentions, spoiler, link and emoji are not translated", () => {
     const original = "**hi** ||hi|| [hi](https://example.org/a(b)) `hi` <@1> <@!2> <@&3> <#4> </foo bar:5> <:thing:6> <a:name:7> <t:123:R> @here";
@@ -30,13 +30,58 @@ test("ordinary punctuation, arithmetic and line breaks reach the provider as typ
     const text = "Hi (there) [yes]!\nA * B = some_value.\r\nWhat now?";
     assert.equal(prepare(text).body, text);
 });
-test("literal token collision, lost, duplicated, reordered and invented tokens", () => {
+test("literal token collisions are preserved and placeholders may move but must be complete and unique", () => {
     const text = "\uE0000\uE001 <@1> and <@2>";
     const masked = prepare(text);
     assert.equal(masked.restore(masked.body), text);
-    const [, first,, last] = masked.body.split(" ");
-    for (const damaged of [first, first + first + last, last + first, first + last + first.replace("0", "9")])
-        assert.throws(() => masked.restore(damaged), /integrity/);
+    const pair = prepare("<@1><@2>");
+    const a = "\uE0000\uE001", b = "\uE0001\uE001";
+    assert.equal(pair.restore("\uE000 1\t\uE001 에게 " + a), "<@2> 에게 <@1>");
+    for (const damaged of [a, a+a+b, b+b, a+b+a, a+b+"\uE0009\uE001", a+"\uE00001\uE001",
+        "\uE001"+b+a, a+"\uE0001 0\uE001", b+"\uE0000", b+"\uE000x\uE001"])
+        assert.throws(() => pair.restore(damaged), /integrity/);
+});
+test("spoiler boundaries reject crossing, escapes and injected delimiters", () => {
+    const source = prepare("Look ||`secret`<@9>||<@1>");
+    const [a,b,c,d,e] = source.body.match(/\uE000\d+\uE001/g);
+    assert.equal(source.restore("봐 "+e+a+c+b+d), "봐 <@1>||<@9>`secret`||");
+    for (const damaged of [b+a+c+d+e, a+b+d+c+e, a+e+b+d+c, ...["\\", "||", "`", "~~~"].map(s => s+a+b+c+d+e)])
+        assert.throws(() => source.restore(damaged), /integrity/);
+});
+test("special Discord tags and emphasized URL suffixes stay separate from prose", () => {
+    const tags = "<id:customize><id:browse><id:guide><id:linked-roles><id:home><t:123:s><t:-5:S>";
+    const special = prepare(tags);
+    assert.equal(special.meaningful, false);
+    assert.equal(special.restore(special.body), tags);
+    const url = "https://en.wikipedia.org/wiki/A_B?q=**x**~y__z";
+    for (const marker of ["*", "**", "***", "_", "__", "___", "~~"]) {
+        const raw = `${marker}see ${url}${marker}. normal`;
+        const masked = prepare(raw);
+        assert.equal(masked.body, "\uE0000\uE001see \uE0001\uE001\uE0002\uE001. normal");
+        assert.equal(masked.restore(masked.body), raw);
+        assert.equal(mobileText(raw), `see ${url}. normal`);
+    }
+    assert.equal(prepare("see https://example.com/q=** normal").body, "see \uE0000\uE001 normal");
+});
+test("a spoiler fence starting on the previous closing line stays intact and masked", () => {
+    const input = "Hello\n```js\nx\n``` ||```js\nleft || SECRET\n```||";
+    const masked = prepare(input);
+    assert.equal(masked.restore(masked.body), input);
+    assert.equal(mobileText(input), "Hello\nx ▰▰▰");
+});
+test("card formatting preserves unpaired marks, nested delimiters, links and code", () => {
+    const prose = "Use foo__bar and 2 ** 3 ~~ ](https://example.org)";
+    assert.equal(mobileText(prose + " **bold** __under__ ~~strike~~ [link](https://e.org/a(b))"), prose + " bold under strike link");
+    assert.equal(mobileText("**unfinished __also ~~open"), "**unfinished __also ~~open");
+    assert.equal(mobileText("___both_ underline__ ***both** italic* ___both__ italic_"), "both underline both italic both italic");
+    assert.equal(mobileText("# **bold *nested*** `*a*` ``a `b` c`` \\*"), "bold nested *a* a `b` c *");
+    for (const fence of ["```", "~~~"]) {
+        const raw = `Intro\n${fence}js\nx\n${fence} ||secret|| end`;
+        assert.equal(mobileText(raw), "Intro\nx ▰▰▰ end");
+        const masked = prepare(raw);
+        assert.equal(masked.restore(masked.body), raw);
+        assert.throws(() => masked.restore("\uE0001\uE001\uE0000\uE001secret\uE0002\uE001"), /integrity/);
+    }
 });
 const rules = { skipCode: true, skipSame: true, skipBots: true, skipOwn: true, maxChars: 40, maxLines: 2, confidence: .6 };
 test("only meaningful language is eligible, including manual mode", () => {

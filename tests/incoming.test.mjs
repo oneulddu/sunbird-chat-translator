@@ -16,6 +16,11 @@ function press(h, label, messageId = "1") {
     return h.actions.find(action => action.label === label).onPress({ messageId });
 }
 
+async function tick(h) {
+    h.time.advance(0);
+    await drain();
+}
+
 for (const source of ["SQL", "context"]) {
     test(`a delayed restore survives reset and a stale ${source} render`, async () => {
         const h = await start("macos", { maxEntries: 0 });
@@ -118,9 +123,9 @@ for (const source of ["newer history", "same-revision history", "newer context"]
         if (source === "newer context") h.hooks.accessory.render({ messageId: "1", message: edit });
         else {
             h.view("10", [edit]);
-            h.time.advance(0);
+            h.render("1");
         }
-        await drain();
+        await tick(h);
         await press(h, "Hide translation");
         h.hooks.unload();
         assert.deepEqual(h.updates, [{ ...full(h), content: "안녕" }, { ...edit, content: "잘 가" }, edit]);
@@ -256,6 +261,7 @@ test("enabling channel translation replaces sparse SQLite messages and restores 
     h.hooks.header.onPress({ channelId: "10" });
     h.render("1");
     await drain();
+    await tick(h);
     assert.deepEqual(h.updates, [translated]);
     await press(h, "Hide translation");
     assert.equal(h.disk.get("ct:replaced")["1"].editedTimestamp, null);
@@ -403,10 +409,11 @@ for (const mode of ["dual", "disabled", "switch"]) {
         const h = await start();
         const messages = [full(h), full(h, "2", "Goodbye")];
         h.view("10", [messages[0]]);
-        h.time.advance(0);
-        await drain();
+        h.render("1");
+        await tick(h);
         h.hooks.accessory.render({ messageId: "2", message: messages[1] });
         await drain();
+        await tick(h);
         assert.deepEqual(h.updates, [{ ...messages[0], content: "안녕" }, { ...messages[1], content: "잘 가" }]);
         if (mode === "switch") h.hooks.switch("300");
         else if (mode === "dual") h.change("display", "dual");
@@ -646,16 +653,55 @@ test("marker filtering defaults on and can be disabled independently", async () 
     assert.equal(h.updates[0].content, "안녕\n-# (translated)");
     h.hooks.unload();
 });
+test("history waits for visibility and drains decimal snowflakes newest first, one per tick", async () => {
+    const h = await start();
+    const ids = ["999", "1000000000000000001", "1000", "1000000000000000002"];
+    const rows = Array.from({ length: 40 }, (_, i) => h.message(String(i), "Hidden"));
+    h.view("10", rows.concat(ids.map(id => h.message(id, "Hello" + id))));
+    await tick(h);
+    assert.deepEqual(h.requests, []);
+    for (const id of [...ids, ids[1], "3"]) h.render(id);
+    h.hooks.messageDelete({ id: "3" });
+    assert.deepEqual(h.requests, []);
+    for (const [i, id] of [ids[3], ids[1], ids[2], ids[0]].entries()) {
+        await tick(h);
+        assert.equal(h.requests.length, i + 1);
+        assert.equal(h.requests[i].split("&q=")[1], "Hello" + id);
+    }
+    h.render("4");
+    h.hooks.switch("300");
+    await tick(h);
+    assert.equal(h.requests.length, 4);
+    assert.deepEqual(h.queries, []);
+    h.hooks.unload();
+});
+
+test("history arriving during a visible SQL lookup translates the current row once without a second render", async () => {
+    const h = await start();
+    const sql = Promise.withResolvers();
+    h.api.stores.sql = () => sql.promise;
+    assert.equal(h.render("4"), undefined);
+    h.view("10", [h.message("4", "Goodbye")]);
+    sql.resolve([{ v: JSON.stringify(h.message("4", "Hello")) }]);
+    await drain();
+    await tick(h);
+    await tick(h);
+    assert.deepEqual(h.requests.map(url => url.split("&q=")[1]), ["Goodbye"]);
+    assert.ok(h.draws.includes("4"));
+    h.hooks.unload();
+});
+
 test("history returns immediately; missing mobile context loads SQLite and redraws", async () => {
     const h = await start("ios");
     assert.equal(h.hooks.response({ path: "/channels/10/messages?limit=50", status: 200, json: () => [h.message("4", "Hello")] }), undefined);
     assert.equal(h.requests.length, 0);
-    h.time.advance(0);
-    await drain();
+    assert.equal(h.render("4"), undefined);
+    await tick(h);
     assert.deepEqual(h.render("4"), { markup: false, text: "│ 안녕\nEnglish → Korean" });
     h.sql.set("%:00000000000000000005", h.message("5", "Goodbye"));
     assert.equal(h.render("5"), undefined);
     await drain();
+    await tick(h);
     assert.match(h.render("5").text, /잘 가/);
     assert.ok(h.draws.includes("5"));
     h.hooks.unload();
@@ -751,6 +797,18 @@ for (const display of ["translated", "dual"]) {
     });
 }
 
+test("mobile plain cards keep literal symbols and code, mask trailing spoilers and copy full markdown", async () => {
+    const h = await start("ios", { simpleMode: true, skipCode: false });
+    h.view("10");
+    const raw = "Hello foo__bar 2 ** 3 ***both* bold** [link](https://e.org) `**raw**`\n```js\n**x**\n``` ||secret|| end";
+    h.hooks.messageCreate(h.message("1", raw));
+    await drain();
+    assert.equal(h.render("1").text, "│ 안녕 foo__bar 2 ** 3 both bold link **raw**\n│ **x** ▰▰▰ end");
+    await press(h, "Copy translation");
+    assert.deepEqual(h.copies, [raw.replace("Hello", "안녕")]);
+    h.hooks.unload();
+});
+
 test("mobile simple mode removes markup and language detail while preserving spoiler privacy", async () => {
     const h = await start("ios", { simpleMode: true });
     h.view("10");
@@ -817,7 +875,7 @@ test("unopened gateway traffic does not change active controls or translate unti
     await drain();
     assert.match(h.hooks.page.sections[0].text, /^Channel: 10\n/);
     assert.equal(h.render("8"), undefined);
-    await drain();
+    await tick(h);
     assert.match(h.render("8").text, /잘 가/);
     h.hooks.header.onPress({ channelId: null });
     assert.deepEqual(h.disk.get("ct:overrides:100"), { "channel:20": { incoming: false } });
@@ -831,8 +889,8 @@ test("history revisiting an already remembered live row enables translation", as
     await drain();
     assert.equal(h.requests.length, 0);
     h.view("30", [message]);
-    h.time.advance(0);
-    await drain();
+    assert.equal(h.render("9"), undefined);
+    await tick(h);
     assert.match(h.render("9").text, /안녕/);
     h.hooks.unload();
 });
@@ -868,6 +926,7 @@ for (const order of ["10 then 20", "20 then 10"]) {
             sql.first();
         }
         await drain();
+        await tick(h);
         h.hooks.schema.status.onPress();
         assert.match(h.hooks.page.sections[0].text, /^Channel: 20\n/);
         h.hooks.messageCreate(h.message("4", "Background", "10"));
@@ -886,6 +945,7 @@ test("render reusing an in-flight message lookup reclaims ownership without dupl
     assert.deepEqual(h.requests, []);
     sql.first();
     await drain();
+    await tick(h);
     h.hooks.schema.status.onPress();
     assert.match(h.hooks.page.sections[0].text, /^Channel: 10\n/);
     assert.deepEqual(h.requests.map(url => url.split("&q=")[1]), ["Hello"]);
@@ -907,7 +967,10 @@ test("same-channel accessory rows can join the committed view regardless of comp
             sql.first();
         }
         await drain();
-        assert.deepEqual(h.requests.map(url => url.split("&q=")[1]).sort(), ["Goodbye", "Hello"]);
+        await tick(h);
+        assert.deepEqual(h.requests.map(url => url.split("&q=")[1]), ["Goodbye"]);
+        await tick(h);
+        assert.deepEqual(h.requests.map(url => url.split("&q=")[1]), ["Goodbye", "Hello"]);
         h.hooks.unload();
     }
 });
@@ -950,6 +1013,7 @@ test("accessory translation rechecks visibility after delayed guild authorizatio
     h.api.stores.sql = async query => /FROM channels/.test(query) ? guild.promise : [{ v: JSON.stringify(message) }];
     h.render("1");
     await drain();
+    await tick(h);
     h.view("20");
     guild.resolve([{ k: "00000000000000000011:00000000000000000010" }]);
     await drain();
@@ -1020,11 +1084,12 @@ test("server ignore restored through channel keys after switch blocks cached and
     h.channels.set("10", "11");
     const message = { ...h.message("1", "Hello"), guild_id: undefined };
     h.view("10", [message, { ...message, id: "2" }]);
-    h.time.advance(0);
-    await drain();
+    h.render("1");
+    await tick(h);
     h.sql.set("%:00000000000000000003", { ...message, id: "3" });
     h.render("3");
     await drain();
+    await tick(h);
     assert.equal(h.queries.filter(([q]) => /FROM channels/.test(q)).length, 1);
     assert.deepEqual(h.requests, []);
     h.hooks.unload();
@@ -1043,8 +1108,8 @@ test("explicit guild opt-in covers background channel and language after restart
     h.change("incoming", true);
     await drain();
     h.view("20", [{ ...h.message("2", "Goodbye", "20"), guild_id: undefined }]);
-    h.time.advance(0);
-    await drain();
+    h.render("2");
+    await tick(h);
     assert.equal(h.requests.length, 1);
     h.hooks.unload();
 });
